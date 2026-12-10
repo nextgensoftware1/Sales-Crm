@@ -11,6 +11,53 @@ type PracticeCandidate = {
 
 export type AuthorizedPractice = { id: string; practiceCode: string }
 
+// ← ADDED: ONE rule for "which copy of this NPI" — used by every save
+// (authorizePractice below) AND by the Practice page, so both always work on
+// the same copy. Before, the page showed the copy owned by the company while
+// a save could write onto whichever copy the database returned first — the
+// saved worksheet then showed on Active Call but the Practice page looked
+// empty ("New"). Preference, among copies that are not deleted:
+//   1. the copy where this company already has a saved worksheet (newest)
+//   2. (Agent / Closer) a copy assigned or transferred to this person
+//   3. the copy owned by this company
+//   4. the Platform (unowned) copy
+//   5. otherwise always the same copy (fixed order), never "whichever came first".
+export type CopyCandidate = { id: string; owner_tenant_id: string | null; deleted_at?: string | null }
+
+export function choosePracticeCopy<T extends CopyCandidate>(candidates: T[], options: {
+  tenantId: string | null
+  /** Copies with this company's worksheet, newest first. */
+  worksheetIds?: string[]
+  /** Copies assigned / transferred to this person (Agent / Closer). */
+  mineIds?: Iterable<string>
+}): T | null {
+  const live = candidates.filter((c) => !c.deleted_at)
+  const pool = (live.length ? live : candidates).slice().sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+  if (!pool.length) return null
+  if (pool.length === 1) return pool[0]
+  const byId = new Map(pool.map((c) => [c.id, c]))
+  for (const id of options.worksheetIds ?? []) { const c = byId.get(id); if (c) return c }
+  const mine = new Set(options.mineIds ?? [])
+  const assigned = pool.find((c) => mine.has(c.id)); if (assigned) return assigned
+  if (options.tenantId) { const owned = pool.find((c) => c.owner_tenant_id === options.tenantId); if (owned) return owned }
+  return pool.find((c) => !c.owner_tenant_id) ?? pool[0]
+}
+
+/** ← ADDED: the copies (of these) where this company has a worksheet, newest first. One small read. */
+export async function companyWorksheetCopyIds(db: SupabaseClient, candidateIds: string[], tenantId: string | null): Promise<string[]> {
+  if (!tenantId || candidateIds.length < 2) return []
+  const { data } = await db.from('lead_worksheets').select('practice_id')
+    .eq('tenant_id', tenantId).in('practice_id', candidateIds).order('updated_at', { ascending: false })
+  return ((data ?? []) as Array<{ practice_id: string }>).map((row) => row.practice_id)
+}
+
+// ← ADDED: the chosen copy as the result shape every action expects.
+async function chosenCopy(db: SupabaseClient, candidates: PracticeCandidate[], tenantId: string | null, mineIds?: Iterable<string>): Promise<AuthorizedPractice> {
+  const worksheetIds = candidates.length > 1 ? await companyWorksheetCopyIds(db, candidates.map((c) => c.id), tenantId) : []
+  const pick = choosePracticeCopy(candidates, { tenantId, worksheetIds, mineIds }) ?? candidates[0]
+  return { id: pick.id, practiceCode: pick.practice_code }
+}
+
 const COMPANY_ROLES = ['company_admin', 'manager', 'team_lead']
 
 async function claimAllows(db: SupabaseClient, practiceIds: string[], tenantId: string): Promise<boolean> {
@@ -49,7 +96,7 @@ export async function authorizePractice(
   if (candidates.length === 0) return null
 
   const role = profile.roles?.key ?? ''
-  if (role === 'super_admin') return { id: candidates[0].id, practiceCode: candidates[0].practice_code }
+  if (role === 'super_admin') return chosenCopy(db, candidates, null) // ← CHANGED: same copy rule as the Practice page
   if (!profile.tenant_id) return null
 
   const directIds = candidates.map((practice) => practice.id)
@@ -69,12 +116,12 @@ export async function authorizePractice(
       ...((transfers ?? []) as Array<{ practice_id: string }>).map((row) => row.practice_id),
     ])
     if (allowedIds.size === 0 || !(await claimAllows(db, accessibleIds, profile.tenant_id))) return null
-    return { id: candidates[0].id, practiceCode: candidates[0].practice_code }
+    return chosenCopy(db, candidates, profile.tenant_id, allowedIds) // ← CHANGED: same copy rule as the Practice page
   }
 
   if (COMPANY_ROLES.includes(role)) {
     const owned = candidates.find((practice) => practice.owner_tenant_id === profile.tenant_id)
-    if (owned) return { id: owned.id, practiceCode: owned.practice_code }
+    if (owned) return chosenCopy(db, candidates, profile.tenant_id) // ← CHANGED: same copy rule as the Practice page
 
     const [{ data: organizationOwned }, { data: allocations }] = await Promise.all([
       orgIds.length
@@ -85,7 +132,7 @@ export async function authorizePractice(
     ])
     if (((organizationOwned ?? []).length > 0 || (allocations ?? []).length > 0)
         && await claimAllows(db, accessibleIds, profile.tenant_id)) {
-      return { id: candidates[0].id, practiceCode: candidates[0].practice_code }
+      return chosenCopy(db, candidates, profile.tenant_id) // ← CHANGED: same copy rule as the Practice page
     }
   }
 

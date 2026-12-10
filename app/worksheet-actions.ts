@@ -3,6 +3,7 @@
 import { createSupabaseServer, getCurrentUser, getCurrentProfile } from '../lib/supabase-server'
 import { authorizePractice } from '../lib/lead-access'
 import { normalizeZone, zonedWallTimeToUtcIso } from '../lib/us-time' // ← ADDED
+import { removeLeadsFromSnapshots } from '../lib/lead-snapshots' // ← ADDED
 
 export type WorksheetData = {
   callDetails: string
@@ -92,6 +93,11 @@ export async function saveWorksheet(practiceCode: string, ws: WorksheetData): Pr
   }
 
   const claimed = Boolean((data as { claimed?: boolean } | null)?.claimed)
+  // ← ADDED: an Agent / Closer's saved lead leaves their Leads Engine queue at
+  // once (the same as the Spreadsheet view), instead of staying in the saved
+  // list until it refreshes. Memory only — no extra database read.
+  const role = (me as { roles?: { key?: string } | null }).roles?.key
+  if (role === 'agent' || role === 'closer') removeLeadsFromSnapshots(user.id, [practice.practiceCode])
   return { ok: true, message: claimed
     ? 'Worksheet saved. This lead is now reserved for your company.'
     : 'Worksheet saved.' }

@@ -16,6 +16,8 @@ import RingCentralDialButton from '../../RingCentralDialButton'
 import { practiceLocations } from '../../../lib/practice-locations' // ← ADDED // ← ADDED: show NPI instead of PR-
 import { getLeadNavigation, leadProfileKey, resolveLeadNavigation } from '../../../lib/lead-snapshots'
 import { getNotWorkedLeadNavigation } from '../../../lib/lead-navigation'
+import LeadPager from './LeadPager' // ← ADDED: pager that keeps the Leads Engine filter
+import { choosePracticeCopy, companyWorksheetCopyIds } from '../../../lib/lead-access' // ← ADDED: same copy rule as saves
 
 const ZONE_BY_STATE: Record<string, string> = {
   CT: 'EST', DE: 'EST', FL: 'EST', GA: 'EST', ME: 'EST', MD: 'EST', MA: 'EST', NH: 'EST',
@@ -136,13 +138,17 @@ export default async function PracticeDetail({
   ])
   const rows = (candidates ?? []) as any[]
 
+  // ← CHANGED: an NPI can exist more than once (e.g. a Platform copy and a
+  // company copy). The page now picks the copy with the SAME rule as every
+  // save (lib/lead-access.ts → choosePracticeCopy), so the worksheet an agent
+  // saves is the one shown here when they come back. One extra small read,
+  // only for NPIs that have more than one copy.
   let practice: any = null
   if (rows.length > 0) {
-    if (myTenantId && !isSuperAdmin) {
-      practice = rows.find((r) => r.owner_tenant_id === myTenantId) ?? rows[0]
-    } else {
-      practice = rows.find((r) => !r.owner_tenant_id) ?? rows[0]
-    }
+    const tenantForCopy = isSuperAdmin ? null : myTenantId ?? null
+    const worksheetIds = rows.length > 1 ? await companyWorksheetCopyIds(supabase, rows.map((r) => r.id), tenantForCopy) : []
+    const mineIds = personalScope ? [...(myAssignments ?? []), ...(myTransfers ?? [])].map((row) => row.practice_id) : []
+    practice = choosePracticeCopy(rows, { tenantId: tenantForCopy, worksheetIds, mineIds }) ?? rows[0]
   }
 
   let authorized = false
@@ -417,9 +423,30 @@ export default async function PracticeDetail({
   const primaryReportingOption = primaryMipsRows[0]?.reporting_option
   const mips2026Value = mips2026(primaryReportingOption) || '—'
 
-  // Penalty: the CSV "Panelty" value for this lead, shown with a $ sign.
-  const penaltyRaw = (primaryProvider?.penalty ?? '').toString().trim()
-  const penaltyValue = penaltyRaw ? `$${Number(penaltyRaw).toLocaleString()}` : '—'
+  // ← ADDED: money from the lead file ("135115", "$135,115.50", "1.10E+08")
+  // shown as "$135,115". Anything that isn't a number is shown as it is.
+  const formatMoney = (raw: unknown): string => {
+    const text = (raw ?? '').toString().trim()
+    if (!text) return '—'
+    const n = Number(text.replace(/[$,\s]/g, ''))
+    if (!Number.isFinite(n)) return text
+    const digits = Math.abs(n).toLocaleString('en-US', { maximumFractionDigits: 2 })
+    return n < 0 ? `-$${digits}` : `$${digits}`
+  }
+  // ← ADDED: percentage from the lead file ("-9", "1.69", "-9%") shown as "-9%".
+  const formatPercent = (raw: unknown): string => {
+    const text = (raw ?? '').toString().trim()
+    if (!text) return '—'
+    if (text.endsWith('%')) return text
+    const n = Number(text.replace(/,/g, ''))
+    return Number.isFinite(n) ? `${n.toLocaleString('en-US', { maximumFractionDigits: 2 })}%` : text
+  }
+
+  // Penalty: the CSV "Panelty" / "Penelty" value for this lead, shown with a $ sign.
+  const penaltyValue = formatMoney(primaryProvider?.penalty) // ← CHANGED: "$1,234" in the file no longer shows "$NaN"
+  // ← ADDED: "Allowed Charges" and "payment adjustment percentage" from the lead file.
+  const allowedChargesValue = formatMoney(primaryProvider?.allowed_charges_2024)
+  const paymentAdjustmentValue = formatPercent(primaryProvider?.payment_adj_pct || primaryProvider?.payment_adj_2026_pct)
 
   // ← ADDED: MIPS view only — the CMS figures from the lead file, shown
   // exactly as they are in the CSV (no rounding or reformatting). Each value
@@ -441,9 +468,9 @@ export default async function PracticeDetail({
   }
   const mipsStats: { label: string; value: string }[] = [
     { label: 'MIPS Score 2024', value: providerField(['mips_score_2024', 'MIPS_Score_2024']) },
-    { label: 'Payment Adj 2026 %', value: providerField(['payment_adj_2026_pct', 'payment_adj_2026', 'Payment_Adj_2026_%']) },
+    { label: 'Payment Adj 2026 %', value: providerField(['payment_adj_2026_pct', 'payment_adj_2026', 'Payment_Adj_2026_%', 'payment_adj_pct']) }, // ← CHANGED: + "payment adjustment percentage" column
     { label: 'Allowed Charges 2024', value: providerField(['allowed_charges_2024', 'Allowed_Charges_2024']) },
-    { label: 'Est Penalty 2026 $', value: providerField(['est_penalty_2026', 'est_penalty_2026_usd', 'Est_Penalty_2026_$']) },
+    { label: 'Est Penalty 2026 $', value: providerField(['est_penalty_2026', 'est_penalty_2026_usd', 'Est_Penalty_2026_$', 'penalty']) }, // ← CHANGED: + "Penelty" column
     // ← CHANGED: Medicare Patients replaces Payment Adj % (needs database/mips-medicare-patients.sql)
     { label: 'Medicare Patients', value: providerField(['medicare_patients', 'medicare patients']) },
   ].map((stat) => ({ ...stat, value: plainNumber(stat.value) }))
@@ -682,19 +709,15 @@ export default async function PracticeDetail({
               <Link prefetch={false} href={back.href} className="lead-back-btn" title={back.label}>
                 <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round"><path d="m15 18-6-6 6-6" /></svg>
               </Link>
-              <div className="lead-pager">
-                {prevCode ? (
-                  <Link prefetch={false} href={`/practice/${encodeURIComponent(prevCode)}${navigationQueryForPosition(navigation.previousPosition)}`} title="Previous Lead">
-                    <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round"><path d="m15 18-6-6 6-6" /></svg>
-                  </Link>
-                ) : <span className="lead-pager-disabled"><svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round"><path d="m15 18-6-6 6-6" /></svg></span>}
-                <span className="lead-pager-count">{navigationCodes === null ? 'Count unavailable' : currentIndex >= 0 ? <>{currentIndex + 1} / {totalCount}</> : from === 'leads' && navigation.nextPosition !== null ? <>Next {navigation.nextPosition + 1} / {totalCount}</> : <>{totalCount} {fromEmailReport ? 'email leads' : 'available leads'}</>}</span>
-                {nextCode ? (
-                  <Link prefetch={false} href={`/practice/${encodeURIComponent(nextCode)}${navigationQueryForPosition(navigation.nextPosition)}`} title="Next Lead">
-                    <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round"><path d="m9 18 6-6-6-6" /></svg>
-                  </Link>
-                ) : <span className="lead-pager-disabled"><svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round"><path d="m9 18 6-6-6-6" /></svg></span>}
-              </div>
+              {/* ← CHANGED: Previous / count / Next — stays on the Leads Engine filter (see LeadPager.tsx) */}
+              <LeadPager
+                currentCode={code}
+                navId={from === 'leads' && typeof nav === 'string' ? nav : null}
+                navQuery={navQuery}
+                serverPrevHref={prevCode ? `/practice/${encodeURIComponent(prevCode)}${navigationQueryForPosition(navigation.previousPosition)}` : null}
+                serverNextHref={nextCode ? `/practice/${encodeURIComponent(nextCode)}${navigationQueryForPosition(navigation.nextPosition)}` : null}
+                serverCount={navigationCodes === null ? 'Count unavailable' : currentIndex >= 0 ? `${currentIndex + 1} / ${totalCount}` : from === 'leads' && navigation.nextPosition !== null ? `Next ${navigation.nextPosition + 1} / ${totalCount}` : `${totalCount} ${fromEmailReport ? 'email leads' : 'available leads'}`}
+              />
               <div>
                 <div className="lead-title-row">
                   <h2 className="lead-title">{mipsTitle}</h2>{/* ← CHANGED: Authorized Official in the MIPS view */}
@@ -786,6 +809,20 @@ export default async function PracticeDetail({
             <div className="lead-stat">
               <span className="lead-stat-value">{penaltyValue}</span>
               <span className="lead-stat-label">Penalty</span>
+            </div>
+          )}
+          {/* ← ADDED: Allowed Charges + Payment Adjustment from the lead file
+              (the MIPS view already shows them in its own boxes). */}
+          {!mipsView && (
+            <div className="lead-stat" title={allowedChargesValue}>
+              <span className="lead-stat-value">{allowedChargesValue}</span>
+              <span className="lead-stat-label">Allowed Charges</span>
+            </div>
+          )}
+          {!mipsView && (
+            <div className="lead-stat" title={paymentAdjustmentValue}>
+              <span className="lead-stat-value">{paymentAdjustmentValue}</span>
+              <span className="lead-stat-label">Payment Adjustment</span>
             </div>
           )}
           <div className="lead-stat">

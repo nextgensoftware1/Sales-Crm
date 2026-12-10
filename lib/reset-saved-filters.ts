@@ -6,7 +6,8 @@
 // panel open/closed are kept — they are not filters.
 // 'hbs-reminder-bell' = the bell's once-a-day reminder copy; cleared so the
 // next person signing in on this computer never sees the previous user's list.
-const SAVED_FILTER_PREFIXES = ['lead-management-filters', 'hbs-reminder-bell'] // ← CHANGED
+// 'lead-nav' = the filtered lead lists kept for the Practice page pager. ← ADDED
+const SAVED_FILTER_PREFIXES = ['lead-management-filters', 'hbs-reminder-bell', 'lead-nav'] // ← CHANGED: + lead-nav
 
 export function clearSavedFilters() {
   try {

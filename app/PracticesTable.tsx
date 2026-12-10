@@ -19,6 +19,7 @@ import {
 import { npiLabel } from '../lib/npi-label' // ← ADDED: show NPI instead of PR-
 import LeadSpreadsheet from './LeadSpreadsheet' // ← ADDED: spreadsheet view for Agents / Closers
 import type { LeadOverview as SheetOverview } from '../lib/lead-filters' // ← ADDED
+import { saveLeadNav } from '../lib/lead-nav-store' // ← ADDED: keep the filtered list for the Practice page pager
 
 type Practice = LeadRow
 
@@ -454,6 +455,14 @@ export default function PracticesTable({ practices: practicesProp, packedPractic
       .filter((code) => !sheetSavedCodes.has(code)), // ← CHANGED: minus leads just saved in the spreadsheet
     [serverPaging, serverView.codes, filtered, sheetSavedCodes],
   )
+  // ← ADDED: keep this filtered list in the browser as well, so a lead opened
+  // from it keeps "1 / 79" (Previous / Next) on the Practice page until the
+  // filter is changed or cleared — even after saving a worksheet or when the
+  // server's copy has expired (lib/lead-nav-store, app/practice/[code]/LeadPager).
+  useEffect(() => {
+    if (serverPaging && serverView.navigationId && serverView.codes.length) saveLeadNav(serverView.navigationId, serverView.codes)
+  }, [serverPaging, serverView.navigationId, serverView.codes])
+
   const filteredPositionByCode = useMemo(
     () => new Map(filteredCodes.map((code, index) => [code, index])),
     [filteredCodes],

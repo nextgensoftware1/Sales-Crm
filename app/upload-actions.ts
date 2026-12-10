@@ -901,6 +901,7 @@ const KNOWN_HEADERS = [
   'NPPES_AuthOfficial_Title', 'NPPES_AuthOfficial_Phone', 'NPPES_AuthOfficial_Credential',
   'NPPES_Sex', 'NPPES_LastUpdated', 'NPPES_Status', 'NPPES_PrimaryTaxonomyCode', 'NPPES_EnumerationType', 'NPPES_EnumerationDate',
   'Payment_Adj_%', 'Payment_Adj_Pct', 'Payment Adjustment Percentage', 'At_Risk', 'Panelty', 'Penalty',
+  'Penelty', 'Allowed Charges', 'Allowed_Charges', // ← ADDED: new lead file spellings
   'Org_PAC_ID', 'Org_Name', 'Num_Org_Members', 'PECOS_ASCT_CNTL_ID', 'ENRLMT_ID',
   'CMS_CCM', 'CMS_PCM', 'CMS_AWV', 'CMS_TCM', 'CMS_BHI', 'CMS_RPM', 'CMS_RCM', 'CMS_Category', 'MIPS_By_Year',
   'Lead_Category', // ← ADDED: "Email" marks an email-marketing lead
@@ -1004,7 +1005,7 @@ export async function uploadLeadsCsv(
     // text exactly as in the file. Needs database/mips-cms-figures.sql.
     mips_score_2024: col(row, 'MIPS_Score_2024'),
     payment_adj_2026_pct: col(row, 'Payment_Adj_2026_%'),
-    allowed_charges_2024: col(row, 'Allowed_Charges_2024'),
+    allowed_charges_2024: firstOf(row, ['Allowed_Charges_2024', 'Allowed Charges', 'Allowed_Charges']), // ← CHANGED: + "Allowed Charges" (new lead file)
     est_penalty_2026: col(row, 'Est_Penalty_2026_$'),
     medicare_patients: col(row, 'medicare patients') || col(row, 'Medicare_Patients'), // ← ADDED: needs database/mips-medicare-patients.sql
   })
@@ -1146,7 +1147,7 @@ export async function uploadLeadsCsv(
       nppes_last_updated: col(row, 'NPPES_LastUpdated') || '',
       payment_adj_pct: col(row, 'Payment_Adj_%') || col(row, 'Payment_Adj_Pct') || col(row, 'Payment Adjustment Percentage') || '',
       at_risk: col(row, 'At_Risk') || '',
-      penalty: col(row, 'Panelty') || col(row, 'Penalty') || '',
+      penalty: col(row, 'Panelty') || col(row, 'Penelty') || col(row, 'Penalty') || '', // ← CHANGED: + "Penelty" (new lead file)
       status: col(row, 'NPPES_Status') || '',
       taxonomy_code: col(row, 'NPPES_PrimaryTaxonomyCode') || '',
       mailing_phone: col(row, 'NPPES_MailingPhone') || col(row, 'NPPES_ContactPhone') || '',
@@ -1320,7 +1321,7 @@ export async function uploadLeadsCsv(
       nppes_last_updated: col(row, 'NPPES_LastUpdated') || null,
       payment_adj_pct: col(row, 'Payment_Adj_%') || col(row, 'Payment_Adj_Pct') || col(row, 'Payment Adjustment Percentage') || null,
       at_risk: col(row, 'At_Risk') || null,
-      penalty: col(row, 'Panelty') || col(row, 'Penalty') || null,
+      penalty: col(row, 'Panelty') || col(row, 'Penelty') || col(row, 'Penalty') || null, // ← CHANGED: + "Penelty" (new lead file)
       status: col(row, 'NPPES_Status') || null,
       taxonomy_code: col(row, 'NPPES_PrimaryTaxonomyCode') || null,
       mailing_phone: col(row, 'NPPES_MailingPhone') || col(row, 'NPPES_ContactPhone') || null,

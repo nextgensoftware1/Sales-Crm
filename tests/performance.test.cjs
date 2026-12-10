@@ -2676,3 +2676,90 @@ test("database-paged Lead Pool: the browser's first request after opening is ser
     process.env.CRM_SERVER_PAGED_LEADS = '0'; process.env.CRM_DB_PAGED_LEADS = '0'
   }
 })
+
+// ---------------------------------------------------------------------------
+// One NPI, several copies: every save and the Practice page pick the SAME copy.
+// ---------------------------------------------------------------------------
+function copyDb(tables) {
+  const reads = []
+  return { reads, from(table) {
+    const f = []
+    const q = {
+      select() { return q }, order() { return q }, limit() { return q },
+      eq(k, v) { f.push(r => r[k] === v); return q }, is(k, v) { f.push(r => (r[k] ?? null) === v); return q },
+      in(k, vs) { f.push(r => vs.includes(r[k])); return q },
+      maybeSingle() { return Promise.resolve({ data: (tables[table] ?? []).filter(r => f.every(fn => fn(r)))[0] ?? null, error: null }) },
+      then(res, rej) { reads.push(table); return Promise.resolve({ data: (tables[table] ?? []).filter(r => f.every(fn => fn(r))), error: null }).then(res, rej) },
+    }
+    return q
+  } }
+}
+const copies = [
+  { id: 'c-platform', practice_code: 'PR-1275570285', owner_tenant_id: null, deleted_at: null, practice_providers: [] },
+  { id: 'b-company', practice_code: 'PR-1275570285', owner_tenant_id: 'T1', deleted_at: null, practice_providers: [] },
+  { id: 'a-other', practice_code: 'PR-1275570285', owner_tenant_id: 'T2', deleted_at: null, practice_providers: [] },
+]
+
+test('copy rule: worksheet copy → assigned copy → own company copy → Platform copy, never "first returned"', () => {
+  const { choosePracticeCopy } = loadTs('lib/lead-access.ts')
+  const pick = (opts, list = copies) => choosePracticeCopy(list, { tenantId: 'T1', ...opts }).id
+  assert.equal(pick({ worksheetIds: ['c-platform'], mineIds: ['b-company'] }), 'c-platform')    // saved work wins
+  assert.equal(pick({ worksheetIds: ['zzz', 'a-other'] }), 'a-other')                          // newest existing worksheet copy
+  assert.equal(pick({ mineIds: ['c-platform'] }), 'c-platform')                                 // agent's assigned copy
+  assert.equal(pick({}), 'b-company')                                                           // own company copy
+  assert.equal(choosePracticeCopy(copies, { tenantId: 'T9' }).id, 'c-platform')                // else Platform copy
+  assert.equal(pick({}, [...copies].reverse()), 'b-company')                                     // order the database returns doesn't matter
+  const noPlatform = copies.filter(c => c.owner_tenant_id)
+  assert.equal(choosePracticeCopy(noPlatform, { tenantId: 'T9' }).id, choosePracticeCopy([...noPlatform].reverse(), { tenantId: 'T9' }).id)
+  assert.equal(pick({}, [{ ...copies[1], deleted_at: '2026-12-01' }, copies[0]]), 'c-platform')  // a deleted copy is skipped
+  assert.equal(choosePracticeCopy([], { tenantId: 'T1' }), null)
+})
+
+test('agent save goes onto the copy the Practice page shows (the empty-after-save bug)', async () => {
+  const { authorizePractice, choosePracticeCopy } = loadTs('lib/lead-access.ts')
+  const agent = { id: 'agent-1', tenant_id: 'T1', roles: { key: 'agent' } }
+  for (const order of [copies, [...copies].reverse()]) {
+    // assigned the Platform copy; company also owns a copy; no worksheet yet
+    const db = copyDb({ master_practices: order, lead_assignments: [{ practice_id: 'c-platform', assigned_to: 'agent-1', status: 'active' }], lead_worksheets: [], lead_company_claims: [] })
+    const saved = await authorizePractice(db, agent, 'PR-1275570285')
+    const shown = choosePracticeCopy(order, { tenantId: 'T1', worksheetIds: [], mineIds: ['c-platform'] })
+    assert.equal(saved.id, shown.id); assert.equal(saved.id, 'c-platform')
+    // after saving, the worksheet exists on that copy → both keep choosing it
+    const db2 = copyDb({ master_practices: order, lead_assignments: [{ practice_id: 'c-platform', assigned_to: 'agent-1', status: 'active' }],
+      lead_worksheets: [{ practice_id: 'c-platform', tenant_id: 'T1' }], lead_company_claims: [] })
+    assert.equal((await authorizePractice(db2, agent, 'PR-1275570285')).id, 'c-platform')
+  }
+})
+
+test('company roles and Super Admin: save uses the same copy rule; single-copy leads add no extra read', async () => {
+  const { authorizePractice } = loadTs('lib/lead-access.ts')
+  const admin = { id: 'adm', tenant_id: 'T1', roles: { key: 'company_admin' } }
+  const db = copyDb({ master_practices: copies, lead_worksheets: [{ practice_id: 'c-platform', tenant_id: 'T1' }], lead_company_claims: [] })
+  assert.equal((await authorizePractice(db, admin, 'PR-1275570285')).id, 'c-platform')            // existing worksheet copy beats owned copy
+  const db2 = copyDb({ master_practices: copies, lead_worksheets: [], lead_company_claims: [] })
+  assert.equal((await authorizePractice(db2, admin, 'PR-1275570285')).id, 'b-company')
+  const sa = { id: 'sa', tenant_id: null, roles: { key: 'super_admin' } }
+  assert.equal((await authorizePractice(copyDb({ master_practices: copies }), sa, 'PR-1275570285')).id, 'c-platform')
+  const single = copyDb({ master_practices: [copies[1]], lead_worksheets: [], lead_company_claims: [] })
+  await authorizePractice(single, admin, 'PR-1275570285')
+  assert.equal(single.reads.includes('lead_worksheets'), false)
+})
+
+test('Practice-page save: an Agent / Closer\'s saved lead leaves their cached Leads Engine list at once', async () => {
+  for (const [role, expected] of [['agent', [['auth-me', ['PR-p1']]]], ['closer', [['auth-me', ['PR-p1']]]], ['company_admin', []], ['manager', []]]) {
+    const removed = []
+    const db = database({ master_practices: [{ id: 'p1', practice_code: 'PR-p1', owner_tenant_id: 'a', deleted_at: null, practice_providers: [] }],
+      lead_assignments: [{ practice_id: 'p1', assigned_to: 'me', status: 'active' }], lead_transfers: [{ practice_id: 'p1', to_user_id: 'me' }] }, [])
+    const { saveWorksheet } = loadTs('app/worksheet-actions.ts', {
+      '../lib/supabase-server': {
+        createSupabaseServer: async () => db,
+        getCurrentUser: async () => ({ data: { user: { id: 'auth-me' } } }),
+        getCurrentProfile: async () => ({ data: { id: 'me', tenant_id: 'a', roles: { key: role } } }),
+      },
+      '../lib/lead-snapshots': { removeLeadsFromSnapshots: (userId, codes) => { removed.push([userId, codes]); return null } },
+    })
+    const res = await saveWorksheet('PR-p1', worksheet)
+    assert.equal(res.ok, true, role + ': ' + res.message)
+    assert.deepEqual(removed, expected, role)
+  }
+})
