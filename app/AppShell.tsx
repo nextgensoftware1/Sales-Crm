@@ -14,6 +14,7 @@ import {
   ChartNoAxesCombined, CircleCheckBig, FileCheck2, FileText, Gauge, History,
   ListChecks, RotateCcw, ShieldCheck, Trophy, UserRoundCheck, UsersRound, Wallet,
   Mail, PhoneCall, // ← ADDED: Email Sheet Report / RingCentral
+  KeyRound, // ← ADDED: App Connect key page
 } from 'lucide-react'
 
 // Hand-authored, stroke-based icons (matches the style already used
@@ -43,6 +44,7 @@ const NAV: NavItem[] = [
   { href: '/clients',       label: 'Active Clients', icon: <IconUsers /> },
   { href: '/transfers',     label: 'Transfers',      icon: <IconTransfer /> },
   { href: '/kpi',           label: 'KPI',            icon: <Trophy aria-hidden="true" /> },
+  { href: '/app-connect',   label: 'App Connect',    icon: <KeyRound aria-hidden="true" /> }, // ← ADDED: personal App Connect key
   // Grouped under an "Admin" section header below — same items, hrefs, and
   // visibility rules as before, just visually separated to match the
   // reference image's sidebar grouping.
