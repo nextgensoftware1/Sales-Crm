@@ -18,6 +18,7 @@ import { getLeadNavigation, leadProfileKey, resolveLeadNavigation } from '../../
 import { getNotWorkedLeadNavigation } from '../../../lib/lead-navigation'
 import LeadPager from './LeadPager' // ← ADDED: pager that keeps the Leads Engine filter
 import { choosePracticeCopy, companyWorksheetCopyIds } from '../../../lib/lead-access' // ← ADDED: same copy rule as saves
+import PracticeCalls from './PracticeCalls' // ← ADDED: RingCentral calls (AI notes + transcript)
 
 const ZONE_BY_STATE: Record<string, string> = {
   CT: 'EST', DE: 'EST', FL: 'EST', GA: 'EST', ME: 'EST', MD: 'EST', MA: 'EST', NH: 'EST',
@@ -873,7 +874,10 @@ export default async function PracticeDetail({
               </div>
             </div>
           ) },
-          { label: 'Activity History & Call Logs', content: (
+          // ← CHANGED: lazy, so the RingCentral calls load only when this tab is opened.
+          { label: 'Activity History & Call Logs', lazy: true, content: (
+            <>
+            <PracticeCalls practiceCode={code} />{/* ← ADDED: RingCentral calls with AI notes + transcript */}
             <div className="lead-card">
               <h4>Activity History &amp; Call Logs</h4>
               {(!activity || activity.length === 0) ? (
@@ -890,6 +894,7 @@ export default async function PracticeDetail({
                 </div>
               ))}
             </div>
+            </>
           ) },
         ]} />
       </div>

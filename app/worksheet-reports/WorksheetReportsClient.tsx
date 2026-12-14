@@ -1,7 +1,7 @@
 'use client'
 
 import Link from 'next/link'
-import { createContext, Fragment, useCallback, useContext, useMemo, useState, useSyncExternalStore } from 'react' // ← CHANGED: + useCallback, useSyncExternalStore
+import { createContext, Fragment, useCallback, useContext, useEffect, useMemo, useState, useSyncExternalStore } from 'react' // ← CHANGED: + useCallback, useSyncExternalStore, useEffect
 import { Eye } from 'lucide-react'
 import { useWorksheetSearch } from '../../lib/worksheet-search-store'
 import type { WorksheetReportRow } from '../worksheet-reports-actions'
@@ -9,6 +9,8 @@ import WorksheetDetailModal from './WorksheetDetailModal'
 import { dispositionOptions } from '../../lib/dispositions'
 import { toCsv, toXlsx, downloadFile, type ExportTable } from '../../lib/export-file' // ← ADDED: download selected leads
 import { formatInZone, zoneInfo } from '../../lib/us-time' // ← ADDED: callbacks in practice time
+import CallInsightsModal from './CallInsightsModal' // ← ADDED: RingCentral notes / transcript pop-up
+import { getWorksheetCallFlags } from '../practice-calls-actions' // ← ADDED
 
 // Opens the worksheet details popup; provided by WorksheetReportsClient so
 // every table (including each company group) can use it.
@@ -214,8 +216,21 @@ function ReportTable({
   const safePage = Math.min(page, totalPages)
   const pageStart = (safePage - 1) * pageSize
   const pageRows = rows.slice(pageStart, pageStart + pageSize)
-  const colSpan = showCompanyColumn ? 9 : 8 // ← CHANGED: + Phone column
+  const colSpan = showCompanyColumn ? 11 : 10 // ← CHANGED: + Phone column, + Notes, + Transcript
   const viewWorksheet = useContext(ViewWorksheetContext)
+  // ← ADDED: which rows on this page have RingCentral AI notes / a transcript
+  // (yes/no only, loaded once per page), and the open pop-up.
+  const [callFlags, setCallFlags] = useState<Record<string, { notes: boolean; transcript: boolean }>>({})
+  const [insight, setInsight] = useState<{ row: WorksheetReportRow; mode: 'notes' | 'transcript' } | null>(null)
+  const flagItems = pageRows.map((r) => ({ tenantId: r.tenantId, practiceId: r.practiceId }))
+  const flagKey = flagItems.map((it) => `${it.tenantId}:${it.practiceId}`).join(',')
+  useEffect(() => {
+    if (!flagKey) return
+    let active = true
+    const items = flagKey.split(',').map((k) => { const [tenantId, practiceId] = k.split(':'); return { tenantId, practiceId } })
+    getWorksheetCallFlags(items).then((flags) => { if (active) setCallFlags((prev) => ({ ...prev, ...flags })) }).catch(() => {})
+    return () => { active = false }
+  }, [flagKey])
   const selection = useContext(SelectionContext) // ← ADDED
   const pageKeys = pageRows.map(rowKey)
   const pageAllSelected = !!selection && pageKeys.length > 0 && pageKeys.every((k) => selection.selected.has(k))
@@ -245,6 +260,8 @@ function ReportTable({
               <th>Disposition</th>
               <th>Callback</th>
               <th>Last Updated</th>
+              <th>Notes</th>{/* ← ADDED: RingCentral AI notes */}
+              <th>Transcript</th>{/* ← ADDED: RingCentral transcript */}
             </tr>
           </thead>
           <tbody>
@@ -294,6 +311,17 @@ function ReportTable({
                       <ClientDate iso={r.lastUpdatedAt} />{/* ← CHANGED */}
                       {r.lastUpdatedBy && <div className="subtle" style={{ fontSize: 10.5 }}>by {r.lastUpdatedBy}</div>}
                     </td>
+                    {/* ← ADDED: open the RingCentral AI notes / transcript of this lead */}
+                    <td>
+                      {callFlags[rowKey(r)]?.notes
+                        ? <button type="button" className="btn" style={{ padding: '3px 10px', minHeight: 0, fontSize: 12 }} onClick={() => setInsight({ row: r, mode: 'notes' })} aria-label={`AI notes for ${r.providerName ?? r.practiceName}`}>View</button>
+                        : <span className="subtle">{callFlags[rowKey(r)] ? '—' : '…'}</span>}
+                    </td>
+                    <td>
+                      {callFlags[rowKey(r)]?.transcript
+                        ? <button type="button" className="btn" style={{ padding: '3px 10px', minHeight: 0, fontSize: 12 }} onClick={() => setInsight({ row: r, mode: 'transcript' })} aria-label={`Transcript for ${r.providerName ?? r.practiceName}`}>View</button>
+                        : <span className="subtle">{callFlags[rowKey(r)] ? '—' : '…'}</span>}
+                    </td>
                   </tr>
                   {isOpen && (
                     <tr>
@@ -338,6 +366,7 @@ function ReportTable({
           </tbody>
         </table>
       </div>
+      {insight && <CallInsightsModal row={insight.row} mode={insight.mode} onClose={() => setInsight(null)} />}{/* ← ADDED */}
 
       <div className="report-pagination">
           <span>Showing {rows.length ? pageStart + 1 : 0}-{Math.min(pageStart + pageSize, rows.length)} of {rows.length}</span>
