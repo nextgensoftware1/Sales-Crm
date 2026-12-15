@@ -8,13 +8,53 @@ import type { WorksheetReportRow } from '../worksheet-reports-actions'
 import WorksheetDetailModal from './WorksheetDetailModal'
 import { dispositionOptions } from '../../lib/dispositions'
 import { toCsv, toXlsx, downloadFile, type ExportTable } from '../../lib/export-file' // ← ADDED: download selected leads
-import { formatInZone, zoneInfo } from '../../lib/us-time' // ← ADDED: callbacks in practice time
+import { formatInZone, zoneInfo, normalizeZone, zoneForState, zonedWallTimeToUtcIso, utcToZonedWallTime, US_ZONES, type UsZone } from '../../lib/us-time' // ← CHANGED: + lead zone, show-times-in zone, today in zone
 import CallInsightsModal from './CallInsightsModal' // ← ADDED: RingCentral notes / transcript pop-up
 import { getWorksheetCallFlags } from '../practice-calls-actions' // ← ADDED
 
 // Opens the worksheet details popup; provided by WorksheetReportsClient so
 // every table (including each company group) can use it.
 const ViewWorksheetContext = createContext<((row: WorksheetReportRow) => void) | null>(null)
+
+// ← ADDED: "Show times in" — the clock the Last Updated times (and the Last
+// Updated from–to filter) use: this computer's own clock, or a US zone.
+// Rows aren't removed; only the times change. Remembered in this browser.
+type DisplayZone = 'local' | Exclude<UsZone, 'Arizona'> // ← ADDED
+const DISPLAY_ZONES = US_ZONES.filter((z) => z.value !== 'Arizona') // ← ADDED: EST, CST, MST, PST
+const DisplayZoneContext = createContext<DisplayZone>('local') // ← ADDED
+const DISPLAY_ZONE_KEY = 'activeCall.showTimesIn' // ← ADDED
+const displayZoneListeners = new Set<() => void>() // ← ADDED
+let displayZoneMemory: DisplayZone | null = null // ← ADDED: used if browser storage is blocked
+function isDisplayZone(v: unknown): v is DisplayZone { // ← ADDED
+  return v === 'local' || DISPLAY_ZONES.some((z) => z.value === v)
+}
+function readDisplayZone(): DisplayZone { // ← ADDED
+  if (displayZoneMemory) return displayZoneMemory
+  try {
+    const v = window.localStorage.getItem(DISPLAY_ZONE_KEY)
+    return isDisplayZone(v) ? v : 'local'
+  } catch { return 'local' }
+}
+function subscribeDisplayZone(cb: () => void) { // ← ADDED
+  displayZoneListeners.add(cb)
+  return () => { displayZoneListeners.delete(cb) }
+}
+function writeDisplayZone(v: DisplayZone) { // ← ADDED
+  displayZoneMemory = v
+  try { window.localStorage.setItem(DISPLAY_ZONE_KEY, v) } catch { /* storage blocked — memory copy still works */ }
+  displayZoneListeners.forEach((l) => l())
+}
+const displayZoneLabel = (zone: DisplayZone) => (zone === 'local' ? '' : zoneInfo(zone).label) // ← ADDED
+
+// ← ADDED: the lead's own time zone — the zone saved on the worksheet, or
+// else from the practice's state (same rule as the practice page and Leads
+// spreadsheet). Null when neither is known.
+function leadZone(r: WorksheetReportRow): UsZone | null {
+  const saved = normalizeZone(r.timezone)
+  if (saved) return saved
+  return (r.state ?? '').trim() ? zoneForState(r.state) : null
+}
+const leadZoneLabel = (r: WorksheetReportRow) => { const z = leadZone(r); return z ? zoneInfo(z).label : '' } // ← ADDED
 
 const PAGE_SIZES = [8, 15, 20, 100] as const
 
@@ -43,16 +83,16 @@ function phonesOf(r: WorksheetReportRow): { label: string; value: string }[] {
 }
 
 // ← ADDED: the downloaded file's columns.
-function exportTable(rows: WorksheetReportRow[]): ExportTable {
-  const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString() : '')
+function exportTable(rows: WorksheetReportRow[], zone: DisplayZone = 'local'): ExportTable { // ← CHANGED: + zone
+  const when = (iso: string | null) => (iso ? (zone === 'local' ? new Date(iso).toLocaleString() : formatInZone(iso, zone)) : '') // ← CHANGED: chosen clock
   return {
     // ← CHANGED: "Call Disposition" (same name as the page filter) is now the
     // 3rd column, right after the practice, so it's easy to find and filter.
-    headers: ['NPI', 'Practice', 'Call Disposition', 'Provider / Contact Name', 'Company', 'State', 'Specialty', 'Practice Phone', 'Contact Phone', 'Official Phone', 'Direct Line',
+    headers: ['NPI', 'Practice', 'Call Disposition', 'Provider / Contact Name', 'Company', 'State', 'Time Zone', 'Specialty', 'Practice Phone', 'Contact Phone', 'Official Phone', 'Direct Line',
       'Additional Phone', 'Email', 'Concerned Person', 'Filled By', 'Closer', 'Callback', 'Callback Timezone',
-      'Call Details', 'Handoff Status', 'Last Updated', 'Last Updated By'],
+      'Call Details', 'Handoff Status', zone === 'local' ? 'Last Updated' : `Last Updated (${displayZoneLabel(zone)})`, 'Last Updated By'], // ← CHANGED: + Time Zone, chosen clock
     rows: rows.map((r) => [
-      npiOf(r), r.practiceName, r.disposition ?? '', r.providerName, r.companyName, r.state, r.specialty, r.practicePhone, r.contactPhone, r.officialPhone, r.directLine,
+      npiOf(r), r.practiceName, r.disposition ?? '', r.providerName, r.companyName, r.state, leadZoneLabel(r), r.specialty, r.practicePhone, r.contactPhone, r.officialPhone, r.directLine,
       r.additionalPhone, r.email, r.concernedPerson, r.filledBy, r.assignedCloser,
       r.callbackAt ? formatInZone(r.callbackAt, r.timezone) : '', r.callbackAt || r.timezone ? zoneInfo(r.timezone).label : '', // ← CHANGED: practice time + EST/CST/MST/PST
       r.callDetails, r.handoffStatus, when(r.lastUpdatedAt), r.lastUpdatedBy,
@@ -60,27 +100,59 @@ function exportTable(rows: WorksheetReportRow[]): ExportTable {
   }
 }
 
-// "Last Updated" range filter: From (date + time) → To (date + time).
-// The pickers give local date-times ("2026-10-05T20:00"), which the browser
-// reads in the viewer's own time zone — the same time the table shows — so a
-// range can span days (e.g. Oct 5, 8:00 PM → Oct 6, 2:00 AM).
-function localPickerTime(value: string): number | null {
-  if (!value) return null
-  const t = new Date(value).getTime()
+// ← CHANGED: "Last Updated On" — ONE date, no time. A worksheet matches when it
+// was last updated on that day (midnight to midnight) on the clock chosen in
+// "Show Times In" — e.g. 15 Dec with EST = 15 Dec 12:00 AM – 11:59 PM New York time.
+function startOfDay(day: string, zone: DisplayZone): number | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return null
+  const t = zone === 'local' ? new Date(`${day}T00:00`).getTime() : Date.parse(zonedWallTimeToUtcIso(`${day}T00:00`, zone) ?? '')
   return Number.isNaN(t) ? null : t
 }
 
-function withinRange(value: string | null | undefined, from: string, to: string): boolean {
+function nextDay(day: string): string {
+  const [y, m, d] = day.split('-').map(Number)
+  return new Date(Date.UTC(y, m - 1, d + 1)).toISOString().slice(0, 10)
+}
+
+function onDay(value: string | null | undefined, day: string, zone: DisplayZone = 'local'): boolean {
+  if (!day) return true
+  if (!value) return false
+  const at = new Date(value).getTime()
+  if (Number.isNaN(at)) return false
+  const start = startOfDay(day, zone)
+  const end = startOfDay(nextDay(day), zone) // daylight-saving days are 23 or 25 hours — handled here
+  if (start === null || end === null) return true
+  return at >= start && at < end
+}
+
+// ← ADDED BACK: "Last Updated (from – to)" range, date + time. The picked
+// times are read on the "Show Times In" clock (e.g. 9:00 AM EST), so a range
+// can span days (e.g. Oct 5, 8:00 PM → Oct 6, 2:00 AM).
+function pickerTime(value: string, zone: DisplayZone = 'local'): number | null {
+  if (!value) return null
+  const t = zone === 'local' ? new Date(value).getTime() : Date.parse(zonedWallTimeToUtcIso(value, zone) ?? '')
+  return Number.isNaN(t) ? null : t
+}
+
+function withinRange(value: string | null | undefined, from: string, to: string, zone: DisplayZone = 'local'): boolean {
   if (!from && !to) return true
   if (!value) return false
   const at = new Date(value).getTime()
   if (Number.isNaN(at)) return false
-  const start = localPickerTime(from)
-  const end = localPickerTime(to)
+  const start = pickerTime(from, zone)
+  const end = pickerTime(to, zone)
   if (start !== null && at < start) return false
   // "To" includes that whole minute (e.g. 2:00 AM includes 2:00:59 AM).
   if (end !== null && at > end + 59_999) return false
   return true
+}
+
+/** Today's date ("YYYY-MM-DD") on the chosen clock. */
+function todayIn(zone: DisplayZone): string {
+  const now = new Date()
+  if (zone !== 'local') return utcToZonedWallTime(now.toISOString(), zone).slice(0, 10)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`
 }
 
 // Search box: matches anything on the worksheet — name, NPI / code, phone
@@ -120,6 +192,7 @@ function WorksheetSheet({ rows }: { rows: WorksheetReportRow[] }) {
   const [query, setQuery] = useState('')
   const [pageSize, setPageSize] = useState<number>(15)
   const [page, setPage] = useState(1)
+  const zoneLabel = displayZoneLabel(useContext(DisplayZoneContext)) // ← ADDED
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase()
     if (!needle) return rows
@@ -151,7 +224,7 @@ function WorksheetSheet({ rows }: { rows: WorksheetReportRow[] }) {
       <table className="sheet-grid">
         <thead><tr>
           <th className="sheet-row-number">#</th><th>Company</th><th>Worksheet agent</th>
-          <th>Practice</th><th>State</th><th>Specialty</th><th>Disposition</th><th>Callback</th><th>Last Updated</th>
+          <th>Practice</th><th>State</th><th>Time Zone</th><th>Specialty</th><th>Disposition</th><th>Callback</th><th>Last Updated{zoneLabel && ` (${zoneLabel})`}</th>{/* ← CHANGED: + Time Zone, chosen clock */}
           {columns.map(column => <th key={column}>{column}</th>)}
         </tr></thead>
         <tbody>{pageRows.map((row, index) => <tr key={`${row.companyName}:${row.practiceId}`}>
@@ -163,6 +236,7 @@ function WorksheetSheet({ rows }: { rows: WorksheetReportRow[] }) {
             {row.importData && <span className="badge badge-blue" style={{ marginLeft: 6, fontSize: 9.5 }}>Imported</span>}
           </>)}</td>
           <td>{cell(row, row.state ?? '—')}</td>
+          <td>{cell(row, leadZoneLabel(row) || '—')}</td>{/* ← ADDED */}
           <td>{cell(row, row.specialty ?? '—')}</td>
           <td>{cell(row, row.disposition ?? '—')}</td>
           <td>{cell(row, row.callbackAt ? formatInZone(row.callbackAt, row.timezone) : '—')}</td>{/* ← CHANGED: practice time, e.g. 10:00 AM EST */}
@@ -188,15 +262,20 @@ function WorksheetSheet({ rows }: { rows: WorksheetReportRow[] }) {
 const noopSubscribe = () => () => {}
 function ClientDate({ iso }: { iso: string | null }) {
   const isClient = useSyncExternalStore(noopSubscribe, () => true, () => false)
+  const zone = useContext(DisplayZoneContext) // ← ADDED
   if (!iso) return <>—</>
-  return <>{isClient ? fmtDate(iso) : ''}</>
+  return <>{isClient ? fmtDate(iso, zone) : ''}</>
 }
 
-function fmtDate(iso: string | null): string {
+// ← CHANGED: + zone — a US zone writes the time on that zone's clock with its label.
+function fmtDate(iso: string | null, zone: DisplayZone = 'local'): string {
   if (!iso) return '—'
   const d = new Date(iso)
-  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) +
-    ', ' + d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
+  if (Number.isNaN(d.getTime())) return '—'
+  const timeZone = zone === 'local' ? undefined : zoneInfo(zone).iana
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric', timeZone }) +
+    ', ' + d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', timeZone }) +
+    (zone === 'local' ? '' : ` ${zoneInfo(zone).label}`)
 }
 
 /** One company's slice of rows — the table itself, with its own pagination
@@ -216,7 +295,8 @@ function ReportTable({
   const safePage = Math.min(page, totalPages)
   const pageStart = (safePage - 1) * pageSize
   const pageRows = rows.slice(pageStart, pageStart + pageSize)
-  const colSpan = showCompanyColumn ? 11 : 10 // ← CHANGED: + Phone column, + Notes, + Transcript
+  const colSpan = showCompanyColumn ? 12 : 11 // ← CHANGED: + Phone, Notes, Transcript, Time Zone columns
+  const zoneLabel = displayZoneLabel(useContext(DisplayZoneContext)) // ← ADDED
   const viewWorksheet = useContext(ViewWorksheetContext)
   // ← ADDED: which rows on this page have RingCentral AI notes / a transcript
   // (yes/no only, loaded once per page), and the open pop-up.
@@ -253,13 +333,14 @@ function ReportTable({
               <th>Practice</th>
               {showCompanyColumn && <th>Company</th>}
               <th>State</th>
+              <th>Time Zone</th>{/* ← ADDED: the lead's zone */}
               <th>Specialty</th>
               <th>Phone</th>{/* ← ADDED */}
               <th>Filled By</th>
               <th>Closer</th>
               <th>Disposition</th>
               <th>Callback</th>
-              <th>Last Updated</th>
+              <th>Last Updated{zoneLabel && ` (${zoneLabel})`}</th>{/* ← CHANGED: chosen clock */}
               <th>Notes</th>{/* ← ADDED: RingCentral AI notes */}
               <th>Transcript</th>{/* ← ADDED: RingCentral transcript */}
             </tr>
@@ -296,6 +377,7 @@ function ReportTable({
                     </td>
                     {showCompanyColumn && <td>{r.companyName ?? '—'}</td>}
                     <td>{r.state ?? '—'}</td>
+                    <td title={leadZone(r) ? zoneInfo(leadZone(r)).name : undefined}>{leadZoneLabel(r) || '—'}</td>{/* ← ADDED */}
                     <td>{r.specialty ?? '—'}</td>
                     {/* ← ADDED: all phone numbers for the lead */}
                     <td className="mono" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
@@ -446,9 +528,11 @@ export default function WorksheetReportsClient({
   }), [])
   const selection = useMemo<Selection>(() => ({ selected, toggle: toggleSelect, setMany: setManySelected }), [selected, toggleSelect, setManySelected])
   const selectedRows = useMemo(() => rows.filter((r) => selected.has(rowKey(r))), [rows, selected])
+  // ← ADDED: "Show times in" (this browser remembers the choice).
+  const displayZone = useSyncExternalStore(subscribeDisplayZone, readDisplayZone, () => 'local' as DisplayZone)
   const download = (format: 'csv' | 'xlsx') => {
     if (!selectedRows.length) return
-    const table = exportTable(selectedRows)
+    const table = exportTable(selectedRows, displayZone) // ← CHANGED: + chosen clock
     const stamp = new Date().toISOString().slice(0, 10)
     if (format === 'csv') downloadFile(`active-call-${stamp}.csv`, toCsv(table), 'text/csv;charset=utf-8')
     else downloadFile(`active-call-${stamp}.xlsx`, toXlsx(table, 'Active Call'), 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
@@ -463,9 +547,10 @@ export default function WorksheetReportsClient({
   const [searchText, setSearchText] = useWorksheetSearch()
   const [dispositionFilter, setDispositionFilter] = useState('')
   const [filledByFilter, setFilledByFilter] = useState('')
-  const [updatedFrom, setUpdatedFrom] = useState('') // YYYY-MM-DDTHH:MM (local)
-  const [updatedTo, setUpdatedTo] = useState('')     // YYYY-MM-DDTHH:MM (local)
-  const rangeReversed = !!updatedFrom && !!updatedTo && updatedFrom > updatedTo
+  const [updatedOn, setUpdatedOn] = useState('') // ← ADDED: one date, YYYY-MM-DD
+  const [updatedFrom, setUpdatedFrom] = useState('') // ← ADDED BACK: YYYY-MM-DDTHH:MM on the chosen clock
+  const [updatedTo, setUpdatedTo] = useState('')     // ← ADDED BACK
+  const rangeReversed = !!updatedFrom && !!updatedTo && updatedFrom > updatedTo // ← ADDED BACK
 
   // Every standard disposition (incl. "Send Mail") plus any other saved value.
   const dispositions = useMemo(() => dispositionOptions(rows.map((r) => r.disposition)), [rows])
@@ -480,12 +565,13 @@ export default function WorksheetReportsClient({
     if (searchText && !worksheetMatchesSearch(r, searchText)) return false
     if (dispositionFilter && r.disposition !== dispositionFilter) return false
     if (showFilledBy && filledByFilter && r.filledBy !== filledByFilter) return false
-    if (!withinRange(r.lastUpdatedAt, updatedFrom, updatedTo)) return false
+    if (!onDay(r.lastUpdatedAt, updatedOn, displayZone)) return false // ← ADDED: single date on the chosen clock
+    if (!withinRange(r.lastUpdatedAt, updatedFrom, updatedTo, displayZone)) return false // ← ADDED BACK: from–to range
     return true
-  }), [newestFirst, searchText, dispositionFilter, filledByFilter, showFilledBy, updatedFrom, updatedTo])
+  }), [newestFirst, searchText, dispositionFilter, filledByFilter, showFilledBy, updatedOn, updatedFrom, updatedTo, displayZone])
 
-  const resetFilters = () => { setSearchText(''); setDispositionFilter(''); setFilledByFilter(''); setUpdatedFrom(''); setUpdatedTo('') }
-  const activeFilterCount = [searchText.trim(), dispositionFilter, showFilledBy ? filledByFilter : '', updatedFrom || updatedTo].filter(Boolean).length
+  const resetFilters = () => { setSearchText(''); setDispositionFilter(''); setFilledByFilter(''); setUpdatedOn(''); setUpdatedFrom(''); setUpdatedTo('') } // ← CHANGED
+  const activeFilterCount = [searchText.trim(), dispositionFilter, showFilledBy ? filledByFilter : '', updatedOn, updatedFrom || updatedTo].filter(Boolean).length // ← CHANGED
 
   const toggleRow = (id: string) => {
     setExpanded((prev) => {
@@ -516,6 +602,7 @@ export default function WorksheetReportsClient({
 
   return (
     <ViewWorksheetContext.Provider value={setViewing}>
+    <DisplayZoneContext.Provider value={displayZone}>{/* ← ADDED */}
     <SelectionContext.Provider value={selection}>{/* ← ADDED */}
     <div>
       <div className="report-commandbar">
@@ -555,7 +642,22 @@ export default function WorksheetReportsClient({
               </select>
             </label>
           )}
-          <div className="filter-control"><span>Last Updated (from – to)</span>
+          {/* ← ADDED: the clock used for Last Updated times and the range below */}
+          <label className="filter-control"><span>Show Times In</span>
+            <select className="input" value={displayZone} onChange={(e) => { if (isDisplayZone(e.target.value)) writeDisplayZone(e.target.value) }}>
+              <option value="local">My computer&apos;s time</option>
+              {DISPLAY_ZONES.map((z) => <option key={z.value} value={z.value}>{z.name}</option>)}
+            </select>
+          </label>
+          {/* ← CHANGED: one date (no time) instead of a from–to date + time range */}
+          <div className="filter-control"><span>Last Updated On{displayZone !== 'local' && ` · ${displayZoneLabel(displayZone)}`}</span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <input type="date" className="input" aria-label="Last updated on date" value={updatedOn} onChange={(e) => setUpdatedOn(e.target.value)} />
+              <button type="button" className="btn" onClick={() => setUpdatedOn(todayIn(displayZone))}>Today</button>
+            </div>
+          </div>
+          {/* ← ADDED BACK: from–to range (date + time) on the same clock */}
+          <div className="filter-control"><span>Last Updated (from – to){displayZone !== 'local' && ` · ${displayZoneLabel(displayZone)}`}</span>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
               <input type="datetime-local" className="input" aria-label="Last updated from date and time" value={updatedFrom} max={updatedTo || undefined} onChange={(e) => setUpdatedFrom(e.target.value)} />
               <span className="subtle">to</span>
@@ -584,7 +686,7 @@ export default function WorksheetReportsClient({
         </div>
       )}
 
-      {view === 'sheet' ? <WorksheetSheet key={`${searchText}|${dispositionFilter}|${filledByFilter}|${updatedFrom}|${updatedTo}`} rows={filteredRows} /> : rows.length === 0 ? (
+      {view === 'sheet' ? <WorksheetSheet key={`${searchText}|${dispositionFilter}|${filledByFilter}|${updatedOn}|${updatedFrom}|${updatedTo}|${displayZone}`} rows={filteredRows} /> : rows.length === 0 ? (
         <p className="subtle">No worksheet reports yet — leads will show up here once a call worksheet has been saved.</p>
       ) : filteredRows.length === 0 ? (
         <p className="subtle">No worksheets match these filters. <button type="button" className="report-practice-link" style={{ background: 'none', border: 0, padding: 0, cursor: 'pointer' }} onClick={resetFilters}>Clear filters</button> to see all {rows.length}.</p>
@@ -604,6 +706,7 @@ export default function WorksheetReportsClient({
       )}
     </div>
     </SelectionContext.Provider>
+    </DisplayZoneContext.Provider>{/* ← ADDED */}
       {viewing && (
         <WorksheetDetailModal
           key={viewing.practiceId + viewing.tenantId}
