@@ -5,6 +5,7 @@
 // first opened; each transcript loads only when someone clicks it.
 import { useEffect, useState, type ReactNode } from 'react'
 import { getCallTranscript, getPracticeCalls, type PracticeCall } from '../../practice-calls-actions'
+import { AuditBlock } from '../../CallAuditDetails' // ← ADDED: AI call audit
 
 function when(iso: string | null) {
   if (!iso) return '—'
@@ -127,6 +128,7 @@ export function CallItem({ call, worksheet, startOpen = false, showNotes = true 
         <div style={{ marginTop: 8 }}>
           <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: '.04em', textTransform: 'uppercase', color: 'var(--muted)' }}>AI notes</div>
           {call.notes ? <Notes text={call.notes} /> : <p className="subtle" style={{ fontSize: 13, margin: '2px 0 0' }}>No AI notes for this call.</p>}
+          <AuditBlock callId={call.id} audit={call.audit} />{/* ← ADDED */}
         </div>
       )}
 
@@ -161,7 +163,7 @@ export default function PracticeCalls({ practiceCode }: { practiceCode: string }
   return (
     <div className="lead-card" style={{ marginBottom: 16 }}>
       <h4>RingCentral calls</h4>
-      {calls === null && <p className="lead-activity-empty">Loading RingCentral calls…</p>}
+      {calls === null && <p className="lead-activity-empty">Loading saved calls…</p>}{/* ← CHANGED: read from Supabase, not RingCentral */}
       {message && <p className="lead-activity-empty">{message}</p>}
       {calls !== null && !message && calls.length === 0 && (
         <p className="lead-activity-empty">No RingCentral calls saved for this lead yet. Calls made through App Connect appear here.</p>

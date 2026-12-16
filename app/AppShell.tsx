@@ -15,6 +15,7 @@ import {
   ListChecks, RotateCcw, ShieldCheck, Trophy, UserRoundCheck, UsersRound, Wallet,
   Mail, PhoneCall, // ← ADDED: Email Sheet Report / RingCentral
   KeyRound, // ← ADDED: App Connect key page
+  ClipboardCheck, // ← ADDED: Call Audit page
 } from 'lucide-react'
 
 // Hand-authored, stroke-based icons (matches the style already used
@@ -51,6 +52,7 @@ const NAV: NavItem[] = [
   { href: '/admin',         label: 'Admin',          icon: <IconSettings />, admin: true },
   { href: '/ringcentral',   label: 'RingCentral',    icon: <PhoneCall aria-hidden="true" />, admin: true },
   { href: '/worksheet-reports', label: 'Active Call', icon: <IconReport />, admin: true }, // ← CHANGED: renamed
+  { href: '/call-audit',    label: 'Call Audit',     icon: <ClipboardCheck aria-hidden="true" />, admin: true }, // ← ADDED: AI call audit
   { href: '/email-reports', label: 'Active Email', icon: <Mail aria-hidden="true" />, admin: true }, // ← ADDED
   { href: '/worksheet-updates', label: 'Worksheet Updates', icon: <History aria-hidden="true" />, admin: true },
   { href: '/deleted-leads', label: 'Deleted Leads',  icon: <IconTrash />, admin: true },
@@ -100,6 +102,15 @@ const CONTEXT_NAV: Record<string, ContextNav> = {
       { href: '/worksheet-updates', label: 'Worksheet updates', description: 'Saved edit history', icon: History },
       { href: '/', label: 'Leads Engine', description: 'Return to lead work', icon: ListChecks },
       { href: '/reminders', label: 'Reminders', description: 'Follow-up schedule', icon: CalendarClock },
+    ],
+  },
+  // ← ADDED: Call Audit
+  '/call-audit': {
+    kicker: 'Reporting', title: 'Call Audit', description: 'AI review of every RingCentral call.',
+    items: [
+      { href: '/call-audit', label: 'Call audit', description: 'Scores, coaching, red flags', icon: ClipboardCheck },
+      { href: '/worksheet-reports', label: 'Active call', description: 'Saved call worksheets', icon: FileText },
+      { href: '/', label: 'Leads Engine', description: 'Return to lead work', icon: ListChecks },
     ],
   },
   // ← ADDED
@@ -182,7 +193,7 @@ export default function AppShell({
     if (n.href === '/ringcentral') return showAdmin || canManageUsers
     // Every authenticated role can open reports; the server action scopes
     // managers to their company and agents/closers to their own saved work.
-    if (n.href === '/worksheet-reports' || n.href === '/email-reports') return true // ← CHANGED: + email report
+    if (n.href === '/worksheet-reports' || n.href === '/email-reports' || n.href === '/call-audit') return true // ← CHANGED: + email report, + call audit
     if (n.href === '/worksheet-updates') return showAdmin || canManageUsers
     if (n.href === '/transfers') return showTransfers
     return true
@@ -191,7 +202,7 @@ export default function AppShell({
   // Worksheet Reports is a personal workspace item for Agent and Closer.
   // Management roles keep it with the other administration tools.
   // ← CHANGED: the Email Sheet Report follows the same rule.
-  const isReport = (href: string) => href === '/worksheet-reports' || href === '/email-reports'
+  const isReport = (href: string) => href === '/worksheet-reports' || href === '/email-reports' || href === '/call-audit' // ← CHANGED: + call audit
   const mainItems = items.filter((n) => !n.admin || (isReport(n.href) && !hasManagementAccess))
   const adminItems = items.filter((n) => n.admin && (!isReport(n.href) || hasManagementAccess))
   const [menuOpen, setMenuOpen] = useState(false)

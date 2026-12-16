@@ -6,6 +6,7 @@ import { saveWorksheet, type WorksheetData } from './worksheet-actions'
 import { getClosers, transferToCloser, markAsSold } from './actions'
 import { US_ZONES, normalizeZone, quickWallTime, zonedWallTimeToUtcIso, formatInZone } from '../lib/us-time' // ← ADDED
 import { bellHasReminderFor } from '../lib/reminder-bell-cache' // ← ADDED (standalone: works with the old or new bell)
+import { getAiSuggestion } from './call-audit-actions' // ← ADDED: "Use AI suggestions"
 
 // Disposition options live in lib/dispositions.ts (shared with the filters).
 import { DISPOSITIONS } from '../lib/dispositions'
@@ -122,6 +123,64 @@ export default function Worksheet({ practiceCode, initial, existingTransfer, loc
       initial?.directLine ?? '', initial?.callbackAt ?? '', startZone, initial?.disposition ?? 'New', // ← CHANGED
     ]) : null)
 
+  // ← ADDED: "Use AI suggestions" — fills the form from the AI audit of this
+  // lead's newest RingCentral call. Nothing is saved: the agent checks the
+  // fields and clicks Save as usual (so reminders work exactly as before).
+  //   * disposition and callback are replaced (they belong to this call)
+  //   * the AI summary is added to Call Details (kept if already there)
+  //   * email / concerned person / direct line are filled only when empty
+  //     and when they pass this form's own checks
+  const [aiBusy, setAiBusy] = useState(false)
+  const [aiMsg, setAiMsg] = useState('')
+  const applyAiSuggestions = async () => {
+    setAiBusy(true); setAiMsg('')
+    let res: Awaited<ReturnType<typeof getAiSuggestion>>
+    try { res = await getAiSuggestion(practiceCode) } catch { setAiBusy(false); setAiMsg('Could not load the AI suggestions.'); return }
+    setAiBusy(false)
+    const s = res.suggestion
+    if (!s) { setAiMsg(res.message || 'No AI suggestions for this lead yet.'); return }
+    const filled: string[] = []
+    const notes: string[] = []
+
+    if (res.state === 'ready') {
+      if (s.disposition && (DISPOSITIONS as readonly string[]).includes(s.disposition)) { setDisposition(s.disposition); filled.push('disposition') }
+      if (s.summary) {
+        const summary = s.summary.trim()
+        setCallDetails((prev) => (!prev.trim() ? summary : prev.includes(summary) ? prev : `${prev.trim()}\n\n${summary}`))
+        filled.push('call details')
+      }
+      const person = [s.concernedName, s.concernedRole].filter(Boolean).join(', ')
+        .replace(/[^A-Za-zÀ-ÖØ-öø-ÿ'.,\s-]/g, '').replace(/\s+/g, ' ').trim()
+      if (person && NAME_RE.test(person)) {
+        if (!concernedPerson.trim()) { setConcernedPerson(person); filled.push('concerned person') }
+        else if (concernedPerson.trim().toLowerCase() !== person.toLowerCase()) notes.push(`the AI heard the contact as “${person}”`)
+      }
+      if (s.directLine) {
+        if (!US_PHONE_EXT_RE.test(s.directLine.trim())) notes.push(`direct line “${s.directLine}” is not a full phone number, so it was not filled`)
+        else if (!directLine.trim()) { setDirectLine(s.directLine.trim()); filled.push('direct line') }
+      }
+      if (s.callbackWall) {
+        if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(s.callbackWall)) notes.push(`a callback on ${s.callbackWall} was mentioned without a time — set the time yourself`)
+        else {
+          const zone = normalizeZone(s.callbackZone) ?? timezone
+          const iso = zonedWallTimeToUtcIso(s.callbackWall, zone)
+          if (iso && new Date(iso).getTime() > Date.now()) { setCallbackAt(s.callbackWall); setTimezone(zone); filled.push('callback') }
+          else notes.push('the callback time mentioned on the call has already passed')
+        }
+      }
+    }
+    if (s.email) {
+      if (s.emailStatus === 'invalid' || !EMAIL_RE.test(s.email)) notes.push(`the email ${s.email} looks wrong (its domain cannot receive email) — check it with the client`)
+      else if (!email.trim()) { setEmail(s.email); filled.push(s.emailStatus === 'valid' ? 'email' : 'email (not verified)') }
+      else if (email.trim().toLowerCase() !== s.email.toLowerCase()) notes.push(`the AI heard the email as ${s.email}`)
+    }
+
+    const when = res.callTime ? new Date(res.callTime).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : 'the latest'
+    setAiMsg(filled.length
+      ? `Filled from the AI audit of the ${when} call: ${filled.join(', ')}. Check the fields, then click Save.${notes.length ? ` Note: ${notes.join('; ')}.` : ''}`
+      : `Nothing new to fill from the ${when} call.${notes.length ? ` Note: ${notes.join('; ')}.` : ''}`)
+  }
+
   const save = async () => {
     if (!callDetails.trim()) { setMsg('Call details are required before saving.'); return }
     setTouched(new Set(['additionalPhone', 'email', 'concernedPerson', 'directLine']))
@@ -182,6 +241,17 @@ export default function Worksheet({ practiceCode, initial, existingTransfer, loc
         <p style={{ fontSize: 12, color: 'var(--muted)', background: 'var(--surface-2)', border: '1px solid var(--border)', borderRadius: 6, padding: '10px 12px', marginBottom: 16 }}>
           This lead has already been transferred to {existingTransfer!.closerName} — the worksheet is locked and can no longer be edited from here.
         </p>
+      )}
+
+      {/* ← ADDED: fill the form from the AI audit of the newest call */}
+      {!locked && (
+        <div style={{ marginBottom: 14 }}>
+          <button type="button" className="btn" onClick={applyAiSuggestions} disabled={aiBusy}
+            title="Fills this form from the AI audit of this lead's latest RingCentral call. Nothing is saved until you click Save.">
+            {aiBusy ? 'Loading AI suggestions…' : '✨ Use AI suggestions'}
+          </button>
+          {aiMsg && <p role="status" style={{ fontSize: 12, color: 'var(--muted)', margin: '6px 0 0' }}>{aiMsg}</p>}
+        </div>
       )}
 
       <label className="lead-field-label" style={{ display: 'block', marginBottom: 6 }}>

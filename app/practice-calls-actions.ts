@@ -22,7 +22,22 @@ export type PracticeCall = {
   recordingLink: string | null
   notes: string | null          // RingCentral AI notes (summary, recap, tasks)
   hasTranscript: boolean
+  audit: PracticeCallAudit | null // ← ADDED: the AI call audit, short form (details load on click)
 }
+
+// ← ADDED: the AI audit of one call, short form. Scores are null when the
+// viewer is another agent (only managers and the call's own agent see them).
+export type PracticeCallAudit = {
+  status: string                 // pending / processing / done / failed / skipped
+  mode: string                   // audit / email_only / skipped
+  disposition: string | null
+  summary: string | null
+  auditScore: number | null
+  redFlagCount: number | null
+  email: string | null
+  emailStatus: string | null
+}
+type Viewer = { id: string; fullAudit: (agentUserId: string | null) => boolean } // ← ADDED
 
 type CallRow = {
   id: string
@@ -58,7 +73,7 @@ async function practiceCopyIds(admin: NonNullable<ReturnType<typeof adminClient>
 type Admin = NonNullable<ReturnType<typeof adminClient>>
 
 // ← ADDED: shared by the practice page and Active Call. tenantId null = every company (Super Admin).
-async function loadCalls(admin: Admin, copyIds: string[], tenantId: string | null): Promise<{ ok: boolean; message?: string; calls: PracticeCall[] }> {
+async function loadCalls(admin: Admin, copyIds: string[], tenantId: string | null, viewer: Viewer): Promise<{ ok: boolean; message?: string; calls: PracticeCall[] }> { // ← CHANGED: + viewer
   let query = admin
     .from('rc_calls')
     // Notes are short and come with the list; transcripts are loaded only
@@ -74,10 +89,18 @@ async function loadCalls(admin: Admin, copyIds: string[], tenantId: string | nul
 
   // Which calls have a transcript (ids only — not the text).
   const withTranscript = new Set<string>()
+  const audits = new Map<string, Record<string, unknown>>() // ← ADDED
   if (rows.length) {
-    const { data: tx } = await admin.from('call_transcripts').select('call_id')
-      .in('call_id', rows.map((row) => row.id)).eq('source', 'app_connect').not('transcript', 'is', null)
+    const ids = rows.map((row) => row.id)
+    const [{ data: tx }, { data: au }] = await Promise.all([
+      admin.from('call_transcripts').select('call_id')
+        .in('call_id', ids).eq('source', 'app_connect').not('transcript', 'is', null),
+      // ← ADDED: AI audits (if the call_ai_audits table is missing, this is simply empty)
+      admin.from('call_ai_audits').select('call_id, status, mode, disposition, summary, audit_score, red_flag_count, email, email_status')
+        .in('call_id', ids),
+    ])
     for (const t of (tx ?? []) as Array<{ call_id: string }>) withTranscript.add(t.call_id)
+    for (const a of (au ?? []) as Array<Record<string, unknown>>) audits.set(String(a.call_id), a)
   }
 
   const agentIds = [...new Set(rows.map((row) => row.agent_user_id).filter((id): id is string => Boolean(id)))]
@@ -103,9 +126,33 @@ async function loadCalls(admin: Admin, copyIds: string[], tenantId: string | nul
       recordingLink: row.recording_link,
       notes: ai?.ai_summary ?? null,
       hasTranscript: withTranscript.has(row.id),
+      audit: toAudit(audits.get(row.id), viewer.fullAudit(row.agent_user_id)), // ← ADDED
     }
   })
   return { ok: true, calls }
+}
+
+// ← ADDED: short audit for the list. Without full access: no score / red flags.
+function toAudit(a: Record<string, unknown> | undefined, full: boolean): PracticeCallAudit | null {
+  if (!a) return null
+  const text = (v: unknown) => (typeof v === 'string' && v.trim() ? v : null)
+  return {
+    status: String(a.status ?? ''),
+    mode: String(a.mode ?? ''),
+    disposition: text(a.disposition),
+    summary: text(a.summary),
+    auditScore: full && a.audit_score !== null && a.audit_score !== undefined ? Number(a.audit_score) : null,
+    redFlagCount: full ? Number(a.red_flag_count ?? 0) || 0 : null,
+    email: text(a.email),
+    emailStatus: text(a.email_status),
+  }
+}
+
+// ← ADDED: who sees full audits — Super Admin, company roles, and the call's own agent.
+function viewerOf(me: NonNullable<Awaited<ReturnType<typeof signedIn>>>): Viewer {
+  const role = me.roles?.key ?? ''
+  const all = role === 'super_admin' || ['company_admin', 'manager', 'team_lead'].includes(role)
+  return { id: me.id, fullAudit: (agentUserId) => all || agentUserId === me.id }
 }
 
 export async function getPracticeCalls(practiceCode: string): Promise<{ ok: boolean; message?: string; calls: PracticeCall[] }> {
@@ -122,7 +169,7 @@ export async function getPracticeCalls(practiceCode: string): Promise<{ ok: bool
 
   const isSuperAdmin = me.roles?.key === 'super_admin'
   if (!isSuperAdmin && !me.tenant_id) return { ok: true, calls: [] }
-  return loadCalls(admin, copyIds, isSuperAdmin ? null : me.tenant_id)
+  return loadCalls(admin, copyIds, isSuperAdmin ? null : me.tenant_id, viewerOf(me)) // ← CHANGED: + viewer
 }
 
 // ← ADDED: Active Call (worksheet reports) uses the SAME scope as that page:
@@ -286,7 +333,7 @@ export async function getWorksheetCalls(tenantId: string, practiceId: string): P
   if (!code) return { ok: false, message: 'You do not have access to this worksheet.', calls: [] }
   const copyIds = await practiceCopyIds(admin, code)
   if (!copyIds.length) return { ok: true, calls: [] }
-  return loadCalls(admin, copyIds, tenantId)
+  return loadCalls(admin, copyIds, tenantId, viewerOf(me)) // ← CHANGED: + viewer
 }
 
 // Full transcript of one call. Allowed when the user may open the lead

@@ -77,7 +77,7 @@ export default function CallInsightsModal({ row, mode, onClose }: {
 
         <div className="wsm-body">
           <section className="wsm-section">
-            {calls === null && <p className="subtle">Loading RingCentral calls…</p>}
+            {calls === null && <p className="subtle">Loading saved calls…</p>}{/* ← CHANGED: read from Supabase, not RingCentral */}
             {message && <p className="subtle">{message}</p>}
             {calls !== null && !message && shown.length === 0 && (
               <p className="subtle">{mode === 'notes' ? 'No RingCentral calls saved for this lead yet.' : 'No transcript saved for this lead yet.'}</p>
