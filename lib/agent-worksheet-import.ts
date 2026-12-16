@@ -59,6 +59,8 @@ const DISPOSITION_ALIASES: Record<string, string> = {
   ne: 'Not Eligible', noteligible: 'Not Eligible',
   closed: 'Offc Perm Closed', permanentlyclosed: 'Offc Perm Closed', officeclosed: 'Offc Perm Closed', offcpermclosed: 'Offc Perm Closed',
   sendmail: 'Send Mail', sendemail: 'Send Mail', mailsent: 'Send Mail',
+  wrongno: 'Wrong Number', wrongnum: 'Wrong Number', wn: 'Wrong Number', wrong: 'Wrong Number', // ← ADDED
+  disconnected: 'Disconnected Number', notinservice: 'Disconnected Number', numbernotinservice: 'Disconnected Number', dc: 'Disconnected Number', // ← ADDED
 }
 for (const [alias, value] of Object.entries(DISPOSITION_ALIASES)) if (!DISPOSITION_BY_KEY.has(alias)) DISPOSITION_BY_KEY.set(alias, value)
 const EMAIL_ONLY = new Set((EMAIL_RESPONSES as readonly string[]).map(squash).filter((k) => !DISPOSITION_BY_KEY.has(k)))

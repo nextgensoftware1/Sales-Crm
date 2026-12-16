@@ -10,7 +10,7 @@ import { dispositionOptions } from '../../lib/dispositions'
 import { toCsv, toXlsx, downloadFile, type ExportTable } from '../../lib/export-file' // ← ADDED: download selected leads
 import { formatInZone, zoneInfo, normalizeZone, zoneForState, zonedWallTimeToUtcIso, utcToZonedWallTime, US_ZONES, type UsZone } from '../../lib/us-time' // ← CHANGED: + lead zone, show-times-in zone, today in zone
 import CallInsightsModal from './CallInsightsModal' // ← ADDED: RingCentral notes / transcript pop-up
-import { getWorksheetCallFlags } from '../practice-calls-actions' // ← ADDED
+import { getWorksheetCallFlags, type WorksheetCallFlags, type WorksheetCallLength } from '../practice-calls-actions' // ← CHANGED: + types
 
 // Opens the worksheet details popup; provided by WorksheetReportsClient so
 // every table (including each company group) can use it.
@@ -281,6 +281,36 @@ function fmtDate(iso: string | null, zone: DisplayZone = 'local'): string {
 /** One company's slice of rows — the table itself, with its own pagination
  * and row-expansion, reused for both the single-company view and each
  * group in the Super Admin's company-wise view. */
+// ← ADDED: "Call Duration" cell — each RingCentral call's length, newest
+// first (up to 3), then "+N more" and the total. Hover a length to see when
+// the call was made (on the "Show Times In" clock).
+function callLength(sec: number | null): string {
+  if (sec === null || sec === undefined || !Number.isFinite(sec)) return 'n/a'
+  const s = Math.max(0, Math.round(sec))
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60
+  return h ? `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}` : `${m}:${String(r).padStart(2, '0')}`
+}
+
+function CallDurations({ flags }: { flags: WorksheetCallFlags | undefined }) {
+  const zone = useContext(DisplayZoneContext)
+  if (!flags) return <span className="subtle">…</span>
+  const calls: WorksheetCallLength[] = flags.calls ?? []
+  if (!calls.length) return <span className="subtle">—</span>
+  const shown = calls.slice(0, 3)
+  const total = calls.reduce((sum, c) => sum + (c.durationSec ?? 0), 0)
+  return (
+    <div style={{ display: 'grid', gap: 2, whiteSpace: 'nowrap' }}>
+      {shown.map((c, i) => (
+        <span key={i} title={c.startTime ? fmtDate(c.startTime, zone) : undefined} style={{ fontWeight: i === 0 ? 600 : 400 }}>
+          {callLength(c.durationSec)}
+        </span>
+      ))}
+      {calls.length > 3 && <span className="subtle" style={{ fontSize: 11 }}>+{calls.length - 3} more</span>}
+      {calls.length > 1 && <span className="subtle" style={{ fontSize: 11 }}>Total {callLength(total)}</span>}
+    </div>
+  )
+}
+
 function ReportTable({
   rows, showCompanyColumn, expanded, onToggleRow,
 }: {
@@ -295,12 +325,12 @@ function ReportTable({
   const safePage = Math.min(page, totalPages)
   const pageStart = (safePage - 1) * pageSize
   const pageRows = rows.slice(pageStart, pageStart + pageSize)
-  const colSpan = showCompanyColumn ? 12 : 11 // ← CHANGED: + Phone, Notes, Transcript, Time Zone columns
+  const colSpan = showCompanyColumn ? 13 : 12 // ← CHANGED: + Phone, Notes, Transcript, Time Zone, Call Duration columns
   const zoneLabel = displayZoneLabel(useContext(DisplayZoneContext)) // ← ADDED
   const viewWorksheet = useContext(ViewWorksheetContext)
   // ← ADDED: which rows on this page have RingCentral AI notes / a transcript
   // (yes/no only, loaded once per page), and the open pop-up.
-  const [callFlags, setCallFlags] = useState<Record<string, { notes: boolean; transcript: boolean }>>({})
+  const [callFlags, setCallFlags] = useState<Record<string, WorksheetCallFlags>>({}) // ← CHANGED: + each call's length
   const [insight, setInsight] = useState<{ row: WorksheetReportRow; mode: 'notes' | 'transcript' } | null>(null)
   const flagItems = pageRows.map((r) => ({ tenantId: r.tenantId, practiceId: r.practiceId }))
   const flagKey = flagItems.map((it) => `${it.tenantId}:${it.practiceId}`).join(',')
@@ -341,6 +371,7 @@ function ReportTable({
               <th>Disposition</th>
               <th>Callback</th>
               <th>Last Updated{zoneLabel && ` (${zoneLabel})`}</th>{/* ← CHANGED: chosen clock */}
+              <th>Call Duration</th>{/* ← ADDED: each RingCentral call's length, newest first */}
               <th>Notes</th>{/* ← ADDED: RingCentral AI notes */}
               <th>Transcript</th>{/* ← ADDED: RingCentral transcript */}
             </tr>
@@ -393,6 +424,7 @@ function ReportTable({
                       <ClientDate iso={r.lastUpdatedAt} />{/* ← CHANGED */}
                       {r.lastUpdatedBy && <div className="subtle" style={{ fontSize: 10.5 }}>by {r.lastUpdatedBy}</div>}
                     </td>
+                    <td><CallDurations flags={callFlags[rowKey(r)]} /></td>{/* ← ADDED: Call Duration */}
                     {/* ← ADDED: open the RingCentral AI notes / transcript of this lead */}
                     <td>
                       {callFlags[rowKey(r)]?.notes

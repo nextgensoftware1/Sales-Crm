@@ -148,10 +148,14 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 // ← ADDED: for one page of Active Call rows, which have AI notes / a transcript.
 // Only yes/no flags — no text. Rows of other companies are ignored unless
 // the user is Super Admin.
+// ← ADDED: one call's start time and length, for the Call Duration column.
+export type WorksheetCallLength = { startTime: string | null; durationSec: number | null }
+export type WorksheetCallFlags = { notes: boolean; transcript: boolean; calls: WorksheetCallLength[] } // ← ADDED: calls
+
 export async function getWorksheetCallFlags(
   items: Array<{ tenantId: string; practiceId: string }>,
-): Promise<Record<string, { notes: boolean; transcript: boolean }>> {
-  const result: Record<string, { notes: boolean; transcript: boolean }> = {}
+): Promise<Record<string, WorksheetCallFlags>> { // ← CHANGED: + each call's length
+  const result: Record<string, WorksheetCallFlags> = {}
   const me = await signedIn()
   if (!me) return result
   const admin = adminClient()
@@ -171,11 +175,15 @@ export async function getWorksheetCallFlags(
   const { data: copies } = await admin.from('master_practices').select('id, practice_code').in('practice_code', codes)
   const copyCode = new Map(((copies ?? []) as Array<{ id: string; practice_code: string }>).map((p) => [p.id, p.practice_code]))
 
-  const { data: calls } = await admin.from('rc_calls').select('id, tenant_id, practice_id')
+  const { data: calls } = await admin.from('rc_calls').select('id, tenant_id, practice_id, start_time, duration_sec') // ← CHANGED: + start_time, duration_sec
     .in('practice_id', [...copyCode.keys()])
     .in('tenant_id', [...new Set(wanted.map((it) => it.tenantId))])
-  const callRows = (calls ?? []) as Array<{ id: string; tenant_id: string; practice_id: string }>
-  if (!callRows.length) return result
+    .order('start_time', { ascending: false, nullsFirst: false }) // ← ADDED: newest call first
+  const callRows = (calls ?? []) as Array<{ id: string; tenant_id: string; practice_id: string; start_time: string | null; duration_sec: number | null }>
+  if (!callRows.length) {
+    for (const it of wanted) result[`${it.tenantId}:${it.practiceId}`] = { notes: false, transcript: false, calls: [] } // ← ADDED: "no calls" (shows —)
+    return result
+  }
 
   const ids = callRows.map((c) => c.id)
   const [{ data: withNotes }, { data: withText }] = await Promise.all([
@@ -191,6 +199,7 @@ export async function getWorksheetCallFlags(
     result[`${it.tenantId}:${it.practiceId}`] = {
       notes: mine.some((c) => notesSet.has(c.id)),
       transcript: mine.some((c) => textSet.has(c.id)),
+      calls: mine.map((c) => ({ startTime: c.start_time, durationSec: c.duration_sec })), // ← ADDED
     }
   }
   return result
