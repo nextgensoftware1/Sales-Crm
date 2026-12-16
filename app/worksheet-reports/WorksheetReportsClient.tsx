@@ -10,7 +10,7 @@ import { dispositionOptions } from '../../lib/dispositions'
 import { toCsv, toXlsx, downloadFile, type ExportTable } from '../../lib/export-file' // ← ADDED: download selected leads
 import { formatInZone, zoneInfo, normalizeZone, zoneForState, zonedWallTimeToUtcIso, utcToZonedWallTime, US_ZONES, type UsZone } from '../../lib/us-time' // ← CHANGED: + lead zone, show-times-in zone, today in zone
 import CallInsightsModal from './CallInsightsModal' // ← ADDED: RingCentral notes / transcript pop-up
-import { getWorksheetCallFlags, type WorksheetCallFlags, type WorksheetCallLength } from '../practice-calls-actions' // ← CHANGED: + types
+import { getWorksheetCallFlags, getWorksheetTalkTime, type WorksheetCallFlags, type WorksheetCallLength } from '../practice-calls-actions' // ← CHANGED: + types, talk time
 
 // Opens the worksheet details popup; provided by WorksheetReportsClient so
 // every table (including each company group) can use it.
@@ -560,6 +560,28 @@ export default function WorksheetReportsClient({
   }), [])
   const selection = useMemo<Selection>(() => ({ selected, toggle: toggleSelect, setMany: setManySelected }), [selected, toggleSelect, setManySelected])
   const selectedRows = useMemo(() => rows.filter((r) => selected.has(rowKey(r))), [rows, selected])
+
+  // ← ADDED: total talk time of the selected leads (all their calls, any page).
+  // "sig" names one selection, so an answer for an older selection is never shown.
+  const selectionSig = useMemo(() => {
+    let h = 0
+    for (const r of selectedRows) { const k = rowKey(r); for (let i = 0; i < k.length; i++) h = (h * 31 + k.charCodeAt(i)) | 0 }
+    return `${selectedRows.length}:${h}`
+  }, [selectedRows])
+  const [talk, setTalk] = useState<{ sig: string; ok: boolean; totalSec: number; calls: number; unknownLength: number } | null>(null)
+  useEffect(() => {
+    if (!selectedRows.length) return
+    let active = true
+    const sig = selectionSig
+    const items = selectedRows.map((r) => ({ tenantId: r.tenantId, practiceId: r.practiceId }))
+    const timer = setTimeout(() => { // wait until clicking stops
+      getWorksheetTalkTime(items)
+        .then((t) => { if (active) setTalk({ sig, ok: t.ok, totalSec: t.totalSec, calls: t.calls, unknownLength: t.unknownLength }) })
+        .catch(() => { if (active) setTalk({ sig, ok: false, totalSec: 0, calls: 0, unknownLength: 0 }) })
+    }, 300)
+    return () => { active = false; clearTimeout(timer) }
+  }, [selectionSig, selectedRows])
+  const talkNow = talk && talk.sig === selectionSig ? talk : null
   // ← ADDED: "Show times in" (this browser remembers the choice).
   const displayZone = useSyncExternalStore(subscribeDisplayZone, readDisplayZone, () => 'local' as DisplayZone)
   const download = (format: 'csv' | 'xlsx') => {
@@ -711,6 +733,15 @@ export default function WorksheetReportsClient({
             <button type="button" className="btn" onClick={() => setManySelected(filteredRows.map(rowKey), true)}>Select all {filteredRows.length} matching</button>
           )}
           {selected.size > 0 && <button type="button" className="btn" onClick={() => setSelected(new Set())}>Clear selection</button>}
+          {/* ← ADDED: talk time of the selected leads */}
+          {selectedRows.length > 0 && (
+            <span style={{ fontSize: 13 }} title={talkNow?.unknownLength ? `${talkNow.unknownLength} call(s) have no length yet and are not counted` : undefined}>
+              Talk time{' '}
+              {!talkNow ? <span className="subtle">…</span>
+                : !talkNow.ok ? <span className="subtle">unavailable</span>
+                : <><strong>{callLength(talkNow.totalSec)}</strong><span className="subtle"> · {talkNow.calls} call{talkNow.calls === 1 ? '' : 's'}</span></>}
+            </span>
+          )}
           <span style={{ marginLeft: 'auto', display: 'flex', gap: 8 }}>
             <button type="button" className="btn" disabled={!selected.size} onClick={() => download('csv')}>Download CSV</button>
             <button type="button" className="btn btn-primary" disabled={!selected.size} onClick={() => download('xlsx')}>Download Excel</button>

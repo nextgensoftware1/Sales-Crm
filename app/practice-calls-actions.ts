@@ -205,6 +205,76 @@ export async function getWorksheetCallFlags(
   return result
 }
 
+// ← ADDED: total talk time of the leads selected on Active Call (any number,
+// across pages). Counts every RingCentral call of each lead for that company —
+// the same calls the Call Duration column shows. Same access rule as above.
+export type WorksheetTalkTime = { ok: boolean; totalSec: number; calls: number; leadsWithCalls: number; unknownLength: number }
+
+function chunks<T>(list: T[], size = 200): T[][] {
+  const out: T[][] = []
+  for (let i = 0; i < list.length; i += size) out.push(list.slice(i, i + size))
+  return out
+}
+
+export async function getWorksheetTalkTime(items: Array<{ tenantId: string; practiceId: string }>): Promise<WorksheetTalkTime> {
+  const result: WorksheetTalkTime = { ok: false, totalSec: 0, calls: 0, leadsWithCalls: 0, unknownLength: 0 }
+  const me = await signedIn()
+  if (!me) return result
+  const admin = adminClient()
+  if (!admin) return result
+  const isSuperAdmin = me.roles?.key === 'super_admin'
+  const seen = new Set<string>()
+  const wanted = (Array.isArray(items) ? items : []).slice(0, 5000)
+    .filter((it) => it && UUID.test(String(it.tenantId)) && UUID.test(String(it.practiceId)))
+    .filter((it) => isSuperAdmin || it.tenantId === me.tenant_id)
+    .filter((it) => { const k = `${it.tenantId}:${it.practiceId}`; if (seen.has(k)) return false; seen.add(k); return true })
+  if (!wanted.length) return { ...result, ok: true }
+
+  // Supabase returns at most 1000 rows per request: read every page.
+  async function allRows<T>(make: (from: number, to: number) => PromiseLike<{ data: unknown }>): Promise<T[]> {
+    const rows: T[] = []
+    for (let from = 0; ; from += 1000) {
+      const { data } = await make(from, from + 999)
+      const page = (data ?? []) as T[]
+      rows.push(...page)
+      if (page.length < 1000) return rows
+    }
+  }
+
+  // selected rows → practice codes
+  const practiceIds = [...new Set(wanted.map((it) => it.practiceId))]
+  const practiceRows = (await Promise.all(chunks(practiceIds).map((ids) => allRows<{ id: string; practice_code: string }>(
+    (from, to) => admin.from('master_practices').select('id, practice_code').in('id', ids).range(from, to))))).flat()
+  const codeOf = new Map(practiceRows.map((p) => [p.id, p.practice_code]))
+  // one lead per company + practice code (two copies of the same lead count once)
+  const leads = new Set<string>()
+  for (const it of wanted) { const code = codeOf.get(it.practiceId); if (code) leads.add(`${it.tenantId}:${code}`) }
+  if (!leads.size) return { ...result, ok: true }
+
+  // every copy of those practices
+  const codes = [...new Set(practiceRows.map((p) => p.practice_code))]
+  const copyRows = (await Promise.all(chunks(codes).map((list) => allRows<{ id: string; practice_code: string }>(
+    (from, to) => admin.from('master_practices').select('id, practice_code').in('practice_code', list).range(from, to))))).flat()
+  const copyCode = new Map(copyRows.map((p) => [p.id, p.practice_code]))
+
+  // their calls, for the selected companies only
+  const tenants = [...new Set(wanted.map((it) => it.tenantId))]
+  const callRows = (await Promise.all(chunks([...copyCode.keys()]).map((ids) => allRows<{ tenant_id: string; practice_id: string; duration_sec: number | null }>(
+    (from, to) => admin.from('rc_calls').select('tenant_id, practice_id, duration_sec')
+      .in('practice_id', ids).in('tenant_id', tenants).order('id').range(from, to))))).flat()
+
+  const leadsWithCalls = new Set<string>()
+  for (const c of callRows) {
+    const lead = `${c.tenant_id}:${copyCode.get(c.practice_id)}`
+    if (!leads.has(lead)) continue
+    result.calls++
+    leadsWithCalls.add(lead)
+    if (typeof c.duration_sec === 'number' && Number.isFinite(c.duration_sec)) result.totalSec += Math.max(0, c.duration_sec)
+    else result.unknownLength++
+  }
+  return { ...result, ok: true, leadsWithCalls: leadsWithCalls.size }
+}
+
 // ← ADDED: every RingCentral call of one Active Call row's lead (that company only).
 export async function getWorksheetCalls(tenantId: string, practiceId: string): Promise<{ ok: boolean; message?: string; calls: PracticeCall[] }> {
   if (!UUID.test(String(tenantId)) || !UUID.test(String(practiceId))) return { ok: false, message: 'Unknown lead.', calls: [] }
