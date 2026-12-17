@@ -36,6 +36,12 @@ export type PracticeCallAudit = {
   redFlagCount: number | null
   email: string | null
   emailStatus: string | null
+  // ← ADDED (v2, HBS rulebook). rulebookVersion null = audited with the old rules.
+  rulebookVersion: string | null
+  service: string | null
+  callType: string | null
+  qualityBand: string | null      // null for other agents' calls
+  criticalFail: boolean | null    // null for other agents' calls
 }
 type Viewer = { id: string; fullAudit: (agentUserId: string | null) => boolean } // ← ADDED
 
@@ -96,7 +102,7 @@ async function loadCalls(admin: Admin, copyIds: string[], tenantId: string | nul
       admin.from('call_transcripts').select('call_id')
         .in('call_id', ids).eq('source', 'app_connect').not('transcript', 'is', null),
       // ← ADDED: AI audits (if the call_ai_audits table is missing, this is simply empty)
-      admin.from('call_ai_audits').select('call_id, status, mode, disposition, summary, audit_score, red_flag_count, email, email_status')
+      admin.from('call_ai_audits').select('call_id, status, mode, disposition, summary, audit_score, red_flag_count, email, email_status, rulebook_version, primary_service, call_type, quality_band, critical_fail') // ← CHANGED: + v2
         .in('call_id', ids),
     ])
     for (const t of (tx ?? []) as Array<{ call_id: string }>) withTranscript.add(t.call_id)
@@ -145,6 +151,11 @@ function toAudit(a: Record<string, unknown> | undefined, full: boolean): Practic
     redFlagCount: full ? Number(a.red_flag_count ?? 0) || 0 : null,
     email: text(a.email),
     emailStatus: text(a.email_status),
+    rulebookVersion: text(a.rulebook_version), // ← ADDED (v2)
+    service: text(a.primary_service),
+    callType: text(a.call_type),
+    qualityBand: full ? text(a.quality_band) : null,
+    criticalFail: full ? a.critical_fail === true : null,
   }
 }
 

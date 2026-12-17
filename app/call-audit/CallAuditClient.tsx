@@ -1,16 +1,22 @@
 'use client'
 
-// ← ADDED (new file): Call Audit page — the AI audit of every call, with
-// filters (agent, date, score, red flags, AI disposition). Click a row for the
-// scorecard, coaching tips and red flags. Data: getCallAudits (server).
+// Call Audit page — the AI audit of every call. Click a row for the details.
+// Data: getCallAudits (server).
+// ← CHANGED (v2, HBS rulebook):
+//   * columns: Service, Call type, Score + band (Excellent … Poor), FAILED,
+//     red flags by level, Review (wrong info / requires review / worksheet
+//     differs / callback not saved)
+//   * filters: service, call type, band, red flag (any / none / critical /
+//     one flag), needs review — plus date, agent, AI disposition as before
+//   * averages: live calls and voicemails kept separate
+//   * calls audited with the old rules show "old rules" until re-audited
 import Link from 'next/link'
 import { Fragment, useEffect, useMemo, useState } from 'react'
-import { getCallAudits, type CallAuditFilters, type CallAuditPage, type CallAuditRow } from '../call-audit-actions'
-import { AuditDetailsLoader, EmailBadge, flagLabel, scoreClass } from '../CallAuditDetails'
+import { getCallAudits, type AuditOptions, type CallAuditFilters, type CallAuditPage, type CallAuditRow } from '../call-audit-actions'
+import { AuditDetailsLoader, EmailBadge, bandClass, callTypeLabel, isScoredType } from '../CallAuditDetails'
 import { DISPOSITIONS } from '../../lib/dispositions'
 
-// Calls with no real conversation — left out of the average score.
-const NO_CONVERSATION = new Set(['No Answer', 'Voicemail', 'Hung up', 'Wrong Number', 'Disconnected Number', 'Offc Perm Closed'])
+const BANDS = ['Excellent', 'Good', 'Acceptable', 'Needs improvement', 'Poor'] // ← ADDED
 
 function localDay(offsetDays = 0): string {
   const d = new Date()
@@ -34,21 +40,26 @@ function length(sec: number | null): string {
   if (sec === null || !Number.isFinite(sec)) return '—'
   return `${Math.floor(sec / 60)}:${String(Math.round(sec % 60)).padStart(2, '0')}`
 }
+const avg = (list: number[]) => (list.length ? Math.round(list.reduce((s, n) => s + n, 0) / list.length) : null)
 
-export default function CallAuditClient({ personal, showCompany }: { personal: boolean; showCompany: boolean }) {
+export default function CallAuditClient({ personal, showCompany, options }: { personal: boolean; showCompany: boolean; options: AuditOptions }) { // ← CHANGED: + options
   const [fromDay, setFromDay] = useState(localDay(-6))
   const [toDay, setToDay] = useState(localDay(0))
   const [agentId, setAgentId] = useState('')
-  const [score, setScore] = useState<CallAuditFilters['score']>('')
-  const [redFlag, setRedFlag] = useState<CallAuditFilters['redFlag']>('')
+  const [service, setService] = useState('')                                   // ← ADDED
+  const [callType, setCallType] = useState<CallAuditFilters['callType']>('')    // ← ADDED
+  const [band, setBand] = useState('')                                         // ← CHANGED (was score bucket)
+  const [redFlag, setRedFlag] = useState('')
+  const [review, setReview] = useState<CallAuditFilters['review']>('')          // ← ADDED
   const [disposition, setDisposition] = useState('')
   const [result, setResult] = useState<{ key: string; page: CallAuditPage } | null>(null)
   const [open, setOpen] = useState<string | null>(null)
   const [agents, setAgents] = useState<Array<{ id: string; name: string }>>([])
 
   const filters: CallAuditFilters = useMemo(() => ({
-    fromIso: dayIso(fromDay), toIso: dayIso(toDay, true), agentId: agentId || null, score, redFlag, disposition: disposition || null,
-  }), [fromDay, toDay, agentId, score, redFlag, disposition])
+    fromIso: dayIso(fromDay), toIso: dayIso(toDay, true), agentId: agentId || null,
+    service: service || null, callType, band: band || null, redFlag: redFlag || null, review, disposition: disposition || null,
+  }), [fromDay, toDay, agentId, service, callType, band, redFlag, review, disposition])
   const key = JSON.stringify(filters)
 
   useEffect(() => {
@@ -69,25 +80,32 @@ export default function CallAuditClient({ personal, showCompany }: { personal: b
   const page = result?.page
   const rows: CallAuditRow[] = useMemo(() => page?.rows ?? [], [page])
 
-  // Summary for the rows shown.
+  // ← CHANGED (v2): summary — live and voicemail averages kept separate.
   const stats = useMemo(() => {
-    const conversations = rows.filter((r) => r.aiDisposition && !NO_CONVERSATION.has(r.aiDisposition) && r.auditScore !== null)
-    const avg = conversations.length ? Math.round(conversations.reduce((s, r) => s + (r.auditScore ?? 0), 0) / conversations.length) : null
+    const v2 = rows.filter((r) => r.rulebookVersion)
+    const live = v2.filter((r) => r.callType === 'live' && r.qualityScore !== null).map((r) => r.qualityScore as number)
+    const vm = v2.filter((r) => r.callType === 'voicemail' && r.qualityScore !== null).map((r) => r.qualityScore as number)
     const compared = rows.filter((r) => r.agentDisposition && r.savedAfterCall)
     const matched = compared.filter((r) => r.agentDisposition?.toLowerCase() === r.aiDisposition?.toLowerCase()).length
     return {
       calls: rows.length,
-      avg,
-      conversations: conversations.length,
+      oldRules: rows.length - v2.length,
+      liveAvg: avg(live), liveCount: live.length,
+      vmAvg: avg(vm), vmCount: vm.length,
+      failed: v2.filter((r) => r.criticalFail).length,
       withFlags: rows.filter((r) => r.redFlagCount > 0).length,
+      needsReview: v2.filter((r) => r.wrongCount > 0 || r.reviewCount > 0 || r.worksheetDiffers || r.callbackNotRecorded).length,
       compared: compared.length,
       matched,
-      emails: rows.filter((r) => r.email).length,
     }
   }, [rows])
 
-  const reset = () => { setFromDay(localDay(-6)); setToDay(localDay(0)); setAgentId(''); setScore(''); setRedFlag(''); setDisposition('') }
-  const colSpan = 9 + (showCompany ? 1 : 0) + (personal ? 0 : 1)
+  const reset = () => {
+    setFromDay(localDay(-6)); setToDay(localDay(0)); setAgentId(''); setService(''); setCallType('')
+    setBand(''); setRedFlag(''); setReview(''); setDisposition('')
+  }
+  const colSpan = 11 + (showCompany ? 1 : 0) + (personal ? 0 : 1)
+  const flagText = useMemo(() => new Map(options.flags.map((f) => [f.id, f.text])), [options.flags])
 
   return (
     <div>
@@ -106,23 +124,40 @@ export default function CallAuditClient({ personal, showCompany }: { personal: b
             </select>
           </label>
         )}
-        <label className="filter-control"><span>Audit score</span>
-          <select className="input" value={score} onChange={(e) => setScore(e.target.value as CallAuditFilters['score'])}>
-            <option value="">Any score</option>
-            <option value="low">Below 50</option>
-            <option value="mid">50 – 79</option>
-            <option value="high">80 and above</option>
+        {/* ← ADDED (v2) */}
+        <label className="filter-control"><span>Service</span>
+          <select className="input" value={service} onChange={(e) => setService(e.target.value)}>
+            <option value="">All services</option>
+            {options.services.map((sv) => <option key={sv} value={sv}>{sv}</option>)}
+          </select>
+        </label>
+        <label className="filter-control"><span>Call type</span>
+          <select className="input" value={callType} onChange={(e) => setCallType(e.target.value as CallAuditFilters['callType'])}>
+            <option value="">All</option>
+            <option value="live">Live calls</option>
+            <option value="voicemail">Voicemails left</option>
+            <option value="not_scored">Not scored</option>
+          </select>
+        </label>
+        <label className="filter-control"><span>Score band</span>
+          <select className="input" value={band} onChange={(e) => setBand(e.target.value)}>
+            <option value="">Any</option>
+            {BANDS.map((b) => <option key={b} value={b}>{b}</option>)}
           </select>
         </label>
         <label className="filter-control"><span>Red flags</span>
-          <select className="input" value={redFlag} onChange={(e) => setRedFlag(e.target.value as CallAuditFilters['redFlag'])}>
+          <select className="input" value={redFlag} onChange={(e) => setRedFlag(e.target.value)}>
             <option value="">Any</option>
             <option value="any">With red flags</option>
             <option value="none">No red flags</option>
-            <option value="rude">Rude</option>
-            <option value="wrong_information">Wrong information</option>
-            <option value="risky_promise">Risky promise</option>
-            <option value="compliance_miss">Compliance miss</option>
+            <option value="critical">FAILED (critical)</option>
+            {options.flags.map((f) => <option key={f.id} value={f.id}>{f.level === 'critical' ? 'Critical: ' : 'Serious: '}{f.text}</option>)}
+          </select>
+        </label>
+        <label className="filter-control"><span>Review</span>
+          <select className="input" value={review} onChange={(e) => setReview(e.target.value as CallAuditFilters['review'])}>
+            <option value="">All calls</option>
+            <option value="any">Needs review</option>
           </select>
         </label>
         <label className="filter-control"><span>AI disposition</span>
@@ -137,13 +172,13 @@ export default function CallAuditClient({ personal, showCompany }: { personal: b
       {/* Summary */}
       {page?.ok && (
         <div style={{ display: 'flex', gap: 18, flexWrap: 'wrap', fontSize: 13, marginBottom: 12 }}>
-          <span><strong>{stats.calls}</strong> audited call{stats.calls === 1 ? '' : 's'}</span>
-          <span title="Average over real conversations only (No Answer, Voicemail, Hung up, Wrong / Disconnected Number and Office Closed are left out)">
-            Average score: <strong>{stats.avg ?? '—'}</strong>{stats.conversations ? <span className="subtle"> ({stats.conversations} conversations)</span> : null}
-          </span>
+          <span><strong>{stats.calls}</strong> audited call{stats.calls === 1 ? '' : 's'}{stats.oldRules ? <span className="subtle"> ({stats.oldRules} still on old rules)</span> : null}</span>
+          <span>Live call average: <strong>{stats.liveAvg ?? '—'}</strong>{stats.liveCount ? <span className="subtle"> ({stats.liveCount})</span> : null}</span>
+          <span>Voicemail average: <strong>{stats.vmAvg ?? '—'}</strong>{stats.vmCount ? <span className="subtle"> ({stats.vmCount})</span> : null}</span>
+          <span>FAILED: <strong>{stats.failed}</strong></span>
           <span>With red flags: <strong>{stats.withFlags}</strong></span>
+          <span title="Wrong or unverifiable information, worksheet differs from the audit, or a promised callback not saved">Needs review: <strong>{stats.needsReview}</strong></span>
           <span title="Calls whose worksheet was saved after the call">AI = agent disposition: <strong>{stats.compared ? `${stats.matched} of ${stats.compared}` : '—'}</strong></span>
-          <span>Emails found: <strong>{stats.emails}</strong></span>
           {loading && <span className="subtle">Updating…</span>}
         </div>
       )}
@@ -163,39 +198,59 @@ export default function CallAuditClient({ personal, showCompany }: { personal: b
                 {showCompany && <th>Company</th>}
                 <th>Practice</th>
                 <th>Length</th>
+                <th>Service</th>{/* ← ADDED */}
+                <th>Call type</th>{/* ← ADDED */}
+                <th>Score</th>
                 <th>AI disposition</th>
                 <th>Agent disposition</th>
-                <th>Score</th>
                 <th>Red flags</th>
-                <th>Email</th>
+                <th>Review</th>{/* ← ADDED */}
                 <th aria-label="Details" />
               </tr>
             </thead>
             <tbody>
               {rows.map((r) => {
-                const differs = r.agentDisposition && r.savedAfterCall && r.agentDisposition.toLowerCase() !== r.aiDisposition?.toLowerCase()
                 const isOpen = open === r.callId
+                const critical = r.violations.filter((v) => v.level === 'critical').length
+                const serious = r.violations.length - critical
+                const reviewNotes = [
+                  r.wrongCount ? `${r.wrongCount} wrong` : '',
+                  r.reviewCount ? `${r.reviewCount} to verify` : '',
+                  r.worksheetDiffers ? 'worksheet differs' : '',
+                  r.callbackNotRecorded ? 'callback not saved' : '',
+                ].filter(Boolean)
                 return (
                   <Fragment key={r.callId}>
                     <tr>
                       <td style={{ whiteSpace: 'nowrap' }}>{when(r.startTime)}</td>
                       {!personal && <td>{r.agentName ?? '—'}</td>}
                       {showCompany && <td>{r.companyName ?? '—'}</td>}
-                      <td>{r.practiceCode ? <Link href={`/practice/${encodeURIComponent(r.practiceCode)}`}>{r.practiceName ?? r.practiceCode}</Link> : (r.practiceName ?? 'Not in CRM')}</td>
+                      <td>{r.practiceCode ? <Link href={`/practice/${encodeURIComponent(r.practiceCode)}`}>{r.practiceName ?? r.practiceCode}</Link> : <span className="subtle">{r.practiceName ?? 'Not in CRM'}</span>}</td>
                       <td>{length(r.durationSec)}</td>
+                      <td>{r.service && r.service !== 'Not identified' ? r.service : <span className="subtle">—</span>}</td>
+                      <td style={{ whiteSpace: 'nowrap' }}>{r.rulebookVersion ? callTypeLabel(r.callType) : <span className="subtle">—</span>}</td>
+                      <td style={{ whiteSpace: 'nowrap' }}>
+                        {!r.rulebookVersion
+                          ? <span className="subtle" title="Audited with the old rules — will be re-audited">old rules</span>
+                          : isScoredType(r.callType)
+                            ? <span className={bandClass(r.qualityBand)} title={r.qualityBand ?? undefined}>{r.qualityScore ?? '—'} · {r.qualityBand ?? '—'}</span>
+                            : <span className="subtle" title="No conversation or no voicemail message — not scored">N/A</span>}
+                        {r.criticalFail && <> <span className="badge badge-red">FAILED</span></>}
+                      </td>
                       <td>{r.aiDisposition ? <span className="badge badge-blue">{r.aiDisposition}</span> : '—'}</td>
                       <td title={r.agentDisposition && !r.savedAfterCall ? 'Saved before this call — the agent has not saved this call yet' : undefined}>
                         {r.agentDisposition
-                          ? <span className={differs ? 'badge badge-amber' : 'badge badge-grey'}>{r.agentDisposition}{r.savedAfterCall ? '' : ' (earlier)'}</span>
+                          ? <span className={r.worksheetDiffers ? 'badge badge-amber' : 'badge badge-grey'}>{r.agentDisposition}{r.savedAfterCall ? '' : ' (earlier)'}</span>
                           : <span className="subtle">not saved</span>}
                       </td>
-                      <td>{r.aiDisposition && NO_CONVERSATION.has(r.aiDisposition)
-                        ? <span className="subtle" title="No real conversation">n/a</span>
-                        : <span className={scoreClass(r.auditScore)}>{r.auditScore ?? '—'}</span>}</td>
-                      <td>{r.redFlagCount > 0
-                        ? r.redFlagTypes.map((t) => <span key={t} className="badge badge-red" style={{ marginRight: 4 }}>{flagLabel(t)}</span>)
-                        : <span className="subtle">—</span>}</td>
-                      <td>{r.email ? <span style={{ whiteSpace: 'nowrap' }}>{r.email} <EmailBadge status={r.emailStatus} /></span> : <span className="subtle">—</span>}</td>
+                      <td style={{ whiteSpace: 'nowrap' }} title={r.violations.map((v) => flagText.get(v.id) ?? v.id).join('\n') || undefined}>
+                        {r.rulebookVersion
+                          ? (r.violations.length
+                            ? <>{critical > 0 && <span className="badge badge-red">{critical} critical</span>} {serious > 0 && <span className="badge badge-amber">{serious} serious</span>}</>
+                            : <span className="subtle">—</span>)
+                          : (r.redFlagCount > 0 ? <span className="badge badge-grey">{r.redFlagCount}</span> : <span className="subtle">—</span>)}
+                      </td>
+                      <td style={{ fontSize: 12 }}>{reviewNotes.length ? <span className="badge badge-amber" title={reviewNotes.join(', ')}>{reviewNotes.join(' · ')}</span> : <span className="subtle">—</span>}</td>
                       <td>
                         <button type="button" className="btn" style={{ padding: '3px 10px', minHeight: 0, fontSize: 12 }}
                           onClick={() => setOpen(isOpen ? null : r.callId)} aria-expanded={isOpen}>
@@ -207,6 +262,9 @@ export default function CallAuditClient({ personal, showCompany }: { personal: b
                       <tr>
                         <td colSpan={colSpan} style={{ background: 'var(--surface-2)', padding: '12px 14px' }}>
                           {r.summary && <p style={{ margin: '0 0 8px', fontSize: 13 }}>{r.summary}</p>}
+                          {r.email && <p style={{ margin: '0 0 8px', fontSize: 13 }}>✉ {r.email} <EmailBadge status={r.emailStatus} /></p>}
+                          {r.callbackNotRecorded && <p style={{ margin: '0 0 8px', fontSize: 13, color: 'var(--warn, #d97706)' }}>The agent promised a callback on this call, but no callback is saved on the worksheet (HBS rule: promising a callback without recording it).</p>}
+                          {r.worksheetDiffers && <p style={{ margin: '0 0 8px', fontSize: 13, color: 'var(--warn, #d97706)' }}>Requires review: the agent saved “{r.agentDisposition}”, the audit found “{r.aiDisposition}”.</p>}
                           <OpenDetails callId={r.callId} />
                         </td>
                       </tr>
